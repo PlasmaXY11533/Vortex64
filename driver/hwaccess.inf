@@ -1,0 +1,42 @@
+;
+; hwaccess.inf - Vortex64 Hardware Access WDM Kernel Driver
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 11/29/2026,1.0.0.0
+CatalogFile = hwaccess.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+hwaccess.sys = 1,,
+
+[DefaultInstall.NTAMD64]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+hwaccess.sys
+
+[DefaultInstall.NTAMD64.Services]
+AddService = HwAccessDriver, 0x00000002, HwAccess_Service_Inst
+
+[HwAccess_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\hwaccess.sys
+
+[Strings]
+ManufacturerName = "Vortex64 Project"
+DiskName         = "Vortex64 Hardware Access Driver Installation Disk"
+ServiceDesc      = "Vortex64 Low-Level Hardware Access Driver"

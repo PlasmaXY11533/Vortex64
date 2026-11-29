@@ -1,0 +1,30 @@
+# Build outputs & binaries
+build/
+out/
+bin/
+obj/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.sys
+*.pdb
+*.ilk
+*.exp
+*.res
+
+# Runtime configuration, logs & reports
+build/bin/vortex64.ini
+build/bin/vortex64_panel.json
+vortex64.ini
+vortex64_panel.json
+*.csv
+imgui.ini
+
+# IDE / CMake / OS clutter
+.vs/
+.vscode/
+CMakeUserPresets.json
+Thumbs.db
+Desktop.ini
