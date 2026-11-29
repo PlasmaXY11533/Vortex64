@@ -1,14 +1,20 @@
 #include "vortex64/stability_test.hpp"
 #include "vortex64/cpu_detect.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <immintrin.h>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <vector>
 
 namespace vortex64 {
 
@@ -32,6 +38,7 @@ void fpu_avx2_stress_chunk(uint64_t& sink) {
     sink += static_cast<uint64_t>(out[0]);
 }
 
+#ifdef _WIN32
 const char* kGpuStressHlsl = R"HLSL(
 RWStructuredBuffer<float4> Buf : register(u0);
 [numthreads(256, 1, 1)]
@@ -45,6 +52,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
     Buf[dtid.x] = x + y;
 }
 )HLSL";
+#endif
 
 } // namespace
 
@@ -116,6 +124,7 @@ void StabilityStressEngine::start(const StabilityTestOptions& opts) {
     // 2. Disk stress worker (safe temp file)
     if (opts.stress_disk) {
         workers_.emplace_back([this]() {
+#ifdef _WIN32
             auto tmp = std::filesystem::temp_directory_path() / L"vortex64_disk_stress.tmp";
             void* buf = VirtualAlloc(nullptr, 1024U * 1024U, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             HANDLE hf = CreateFileW(
@@ -141,12 +150,35 @@ void StabilityStressEngine::start(const StabilityTestOptions& opts) {
             }
             if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
             if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+#else
+            auto tmp = std::filesystem::temp_directory_path() / "vortex64_disk_stress.tmp";
+            std::vector<uint8_t> buf(1024U * 1024U, 0x33);
+            int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) {
+                while (running_.load(std::memory_order_relaxed)) {
+                    lseek(fd, 0, SEEK_SET);
+                    for (int m = 0; m < 16 && running_.load(std::memory_order_relaxed); ++m) {
+                        (void)write(fd, buf.data(), buf.size());
+                    }
+                    fsync(fd);
+                    lseek(fd, 0, SEEK_SET);
+                    for (int m = 0; m < 16 && running_.load(std::memory_order_relaxed); ++m) {
+                        (void)read(fd, buf.data(), buf.size());
+                    }
+                    ops_counter_.fetch_add(1, std::memory_order_relaxed);
+                }
+                close(fd);
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+            }
+#endif
         });
     }
 
-    // 3. GPU stress worker (D3D11 Compute Shader continuous loop)
+    // 3. GPU stress worker (D3D11 Compute Shader continuous loop on Windows)
     if (opts.stress_gpu) {
         workers_.emplace_back([this]() {
+#ifdef _WIN32
             ID3D11Device* dev = nullptr;
             ID3D11DeviceContext* ctx = nullptr;
             D3D_FEATURE_LEVEL fl{};
@@ -186,6 +218,7 @@ void StabilityStressEngine::start(const StabilityTestOptions& opts) {
             }
             ctx->Release();
             dev->Release();
+#endif
         });
     }
 }

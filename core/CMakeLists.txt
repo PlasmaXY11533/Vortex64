@@ -10,6 +10,7 @@ add_library(vortex64_core STATIC
     src/software_audit.cpp
     src/security_battery.cpp
     src/report_engine.cpp
+    src/auto_updater.cpp
 )
 
 target_include_directories(vortex64_core
@@ -18,21 +19,30 @@ target_include_directories(vortex64_core
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(vortex64_core
-    PUBLIC
-        advapi32
-        kernel32
-        user32
-        setupapi
-        cfgmgr32
-        iphlpapi
-        ws2_32
-        dxgi
-        psapi
-        crypt32
-        ole32
-        oleaut32
-        wbemuuid
-        taskschd
-        uuid
-)
+if(WIN32)
+    target_link_libraries(vortex64_core
+        PUBLIC
+            advapi32
+            kernel32
+            user32
+            setupapi
+            cfgmgr32
+            iphlpapi
+            ws2_32
+            dxgi
+            psapi
+            crypt32
+            ole32
+            oleaut32
+            wbemuuid
+            taskschd
+            winhttp
+            uuid
+    )
+else()
+    target_link_libraries(vortex64_core
+        PUBLIC
+            dl
+            pthread
+    )
+endif()

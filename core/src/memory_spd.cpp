@@ -1,11 +1,16 @@
 #include "vortex64/memory_spd.hpp"
 #include "vortex64/driver_interface.hpp"
 
-#include <windows.h>
+#ifndef _WIN32
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <thread>
 
 namespace vortex64 {
 
@@ -63,7 +68,7 @@ bool smbus_wait_ready(DriverInterface& drv, uint16_t io_base) {
         if ((*st & 0x01U) == 0) { // HOST_BUSY cleared
             return true;
         }
-        Sleep(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
 }
@@ -92,7 +97,7 @@ std::optional<uint8_t> smbus_read_byte_data(DriverInterface& drv, uint16_t io_ba
             drv.write_io_u8(static_cast<uint16_t>(io_base + SMBHSTSTS), 0xFF);
             return data;
         }
-        Sleep(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return std::nullopt;
 }
@@ -119,7 +124,7 @@ bool smbus_write_byte_data(DriverInterface& drv, uint16_t io_base, uint8_t i2c_a
             drv.write_io_u8(static_cast<uint16_t>(io_base + SMBHSTSTS), 0xFF);
             return true;
         }
-        Sleep(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
 }
@@ -362,6 +367,34 @@ SpdModuleInfo MemorySpdDetector::decode_spd_bytes(uint8_t smbus_addr, const std:
 
 MemoryAndSpdInfo MemorySpdDetector::detect(DriverInterface* driver, const SmbiosInfo& smbios) {
     MemoryAndSpdInfo out;
+
+#ifndef _WIN32
+    // Linux native sysfs SPD EEPROM reader (ee1004 / spd5118 / at24 drivers)
+    std::error_code ec;
+    std::filesystem::path i2c_dir("/sys/bus/i2c/devices");
+    if (std::filesystem::exists(i2c_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(i2c_dir, ec)) {
+            std::filesystem::path eep = entry.path() / "eeprom";
+            if (!std::filesystem::exists(eep, ec)) continue;
+            std::ifstream f(eep, std::ios::binary | std::ios::ate);
+            if (!f.is_open()) continue;
+            auto sz = f.tellg();
+            if (sz < 128 || sz > 2048) continue;
+            f.seekg(0, std::ios::beg);
+            std::vector<uint8_t> spd(static_cast<size_t>(sz));
+            if (f.read(reinterpret_cast<char*>(spd.data()), sz)) {
+                auto mod = decode_spd_bytes(static_cast<uint8_t>(0x50 + out.spd_modules.size()), spd);
+                if (mod.present) out.spd_modules.push_back(std::move(mod));
+            }
+        }
+    }
+    if (!out.spd_modules.empty()) {
+        out.smbus_detected = true;
+        out.smbus_controller_name = "Linux I2C/SMBus SPD Sysfs";
+        (void)smbios;
+        return out;
+    }
+#endif
 
     if (driver == nullptr || !driver->is_open()) {
         out.driver_required_note = true;

@@ -11,11 +11,20 @@ target_include_directories(vortex64_sensors
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(vortex64_sensors
-    PUBLIC
-        vortex64_core
-        ws2_32
-        winmm
-        shell32
-        gdi32
-)
+if(WIN32)
+    target_link_libraries(vortex64_sensors
+        PUBLIC
+            vortex64_core
+            ws2_32
+            winmm
+            shell32
+            gdi32
+    )
+else()
+    target_link_libraries(vortex64_sensors
+        PUBLIC
+            vortex64_core
+            rt
+            pthread
+    )
+endif()

@@ -7,12 +7,13 @@
 
 namespace vortex64 {
 
-void MonitorDiagnosticsOverlay::open(HWND host_hwnd, MonitorPattern initial) {
+void MonitorDiagnosticsOverlay::open(v64_wnd_t host_hwnd, MonitorPattern initial) {
     current_ = initial;
     active_ = true;
     just_opened_ = true;
     host_hwnd_ = host_hwnd;
 
+#ifdef _WIN32
     if (host_hwnd_ && !fullscreen_applied_) {
         saved_placement_.length = sizeof(WINDOWPLACEMENT);
         GetWindowPlacement(host_hwnd_, &saved_placement_);
@@ -37,11 +38,13 @@ void MonitorDiagnosticsOverlay::open(HWND host_hwnd, MonitorPattern initial) {
             fullscreen_applied_ = true;
         }
     }
+#endif
 }
 
 void MonitorDiagnosticsOverlay::close() {
     active_ = false;
     just_opened_ = false;
+#ifdef _WIN32
     if (host_hwnd_ && fullscreen_applied_) {
         SetWindowLongPtrW(host_hwnd_, GWL_STYLE, saved_style_);
         SetWindowPos(host_hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -51,6 +54,7 @@ void MonitorDiagnosticsOverlay::close() {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         fullscreen_applied_ = false;
     }
+#endif
 }
 
 const char* MonitorDiagnosticsOverlay::pattern_name(MonitorPattern p) {

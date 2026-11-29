@@ -1,3 +1,4 @@
+#include "vortex64/auto_updater.hpp"
 #include "vortex64/cpu_detect.hpp"
 #include "vortex64/cpu_fpu_bench.hpp"
 #include "vortex64/devices_network.hpp"
@@ -310,7 +311,11 @@ void test_phase5_benchmarks_and_stress() {
     }
 
     auto gpgpu = vortex64::GpgpuBenchmark::run(cancel);
+#ifdef _WIN32
     assert(!gpgpu.empty());
+#else
+    (void)gpgpu;
+#endif
 
     vortex64::StabilityStressEngine stress;
     vortex64::StabilityTestOptions opts{};
@@ -407,9 +412,50 @@ void test_phase6_report_engine() {
     assert(snap.received >= 1);
 }
 
+void test_phase6_auto_updater() {
+    using namespace vortex64;
+    assert(AutoUpdater::compare_versions("1.0.0", "v1.0.1") < 0);
+    assert(AutoUpdater::compare_versions("v1.2.0", "1.2.0") == 0);
+    assert(AutoUpdater::compare_versions("2.0.0", "1.9.9") > 0);
+
+    const std::string sample_json = R"({
+        "tag_name": "v1.1.0",
+        "name": "Vortex64 v1.1.0",
+        "html_url": "https://github.com/PlasmaXY11533/Vortex64/releases/tag/v1.1.0",
+        "published_at": "2026-11-30T00:00:00Z",
+        "body": "Arch Linux port & Auto-Updater",
+        "assets": [
+            {
+                "name": "vortex64-win64.zip",
+                "browser_download_url": "https://github.com/PlasmaXY11533/Vortex64/releases/download/v1.1.0/vortex64-win64.zip",
+                "size": 1048576
+            },
+            {
+                "name": "vortex64-linux-x86_64.tar.gz",
+                "browser_download_url": "https://github.com/PlasmaXY11533/Vortex64/releases/download/v1.1.0/vortex64-linux-x86_64.tar.gz",
+                "size": 900000
+            }
+        ]
+    })";
+    auto parsed_win = AutoUpdater::parse_github_release_json(sample_json, "1.0.0", true);
+    assert(parsed_win.success);
+    assert(parsed_win.update_available);
+    assert(parsed_win.latest_tag == "v1.1.0");
+    assert(parsed_win.assets.size() == 2);
+    assert(parsed_win.matched_asset.name == "vortex64-win64.zip");
+
+    auto parsed_lin = AutoUpdater::parse_github_release_json(sample_json, "1.0.0", false);
+    assert(parsed_lin.success);
+    assert(parsed_lin.matched_asset.name == "vortex64-linux-x86_64.tar.gz");
+}
+
 } // namespace
 
+#ifdef _WIN32
 int wmain() {
+#else
+int main() {
+#endif
     test_ioctl_codes_unique();
     test_closed_driver_guards();
     test_missing_driver_file_error();
@@ -420,6 +466,7 @@ int wmain() {
     test_phase4_software_and_security_audit();
     test_phase5_benchmarks_and_stress();
     test_phase6_report_engine();
+    test_phase6_auto_updater();
 
     std::printf("[PASS] All Vortex64 Phase 1, 2, 3, 4, 5 & 6 tests passed.\n");
     return 0;

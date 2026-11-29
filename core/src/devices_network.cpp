@@ -1,5 +1,6 @@
 #include "vortex64/devices_network.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -10,6 +11,15 @@
 #include <usbioctl.h>
 #include <usbiodef.h>
 #include <initguid.h>
+#else
+#include <arpa/inet.h>
+#include <filesystem>
+#include <fstream>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -19,6 +29,7 @@ namespace vortex64 {
 
 namespace {
 
+#ifdef _WIN32
 DEFINE_GUID(V64_GUID_DEVINTERFACE_USB_HUB, 0xF18A0E88, 0xC30C, 0x11D0,
             0x88, 0x15, 0x00, 0xA0, 0xC9, 0x06, 0xBE, 0xD8);
 
@@ -289,6 +300,115 @@ std::vector<NetworkAdapterInfo> detect_network_adapters() {
     }
     return list;
 }
+
+#else // Linux sysfs PCI/USB + getifaddrs Network enumeration
+
+std::string read_line_trim(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    std::string s;
+    if (std::getline(f, s)) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    }
+    return s;
+}
+
+std::vector<PciDeviceInfo> detect_pci_devices() {
+    std::vector<PciDeviceInfo> list;
+    std::error_code ec;
+    std::filesystem::path pci("/sys/bus/pci/devices");
+    if (!std::filesystem::exists(pci, ec)) return list;
+
+    for (const auto& entry : std::filesystem::directory_iterator(pci, ec)) {
+        PciDeviceInfo d;
+        d.location = entry.path().filename().string();
+        std::string vstr = read_line_trim(entry.path() / "vendor");
+        std::string dstr = read_line_trim(entry.path() / "device");
+        d.vendor_id = static_cast<uint16_t>(std::strtoul(vstr.c_str(), nullptr, 0));
+        d.device_id = static_cast<uint16_t>(std::strtoul(dstr.c_str(), nullptr, 0));
+        d.irq_summary = "IRQ " + read_line_trim(entry.path() / "irq");
+
+        std::ifstream uf(entry.path() / "uevent");
+        std::string line, driver_name, pci_cls;
+        while (std::getline(uf, line)) {
+            if (line.rfind("DRIVER=", 0) == 0) driver_name = line.substr(7);
+            else if (line.rfind("PCI_CLASS=", 0) == 0) pci_cls = line.substr(10);
+        }
+        d.description = driver_name.empty() ? ("PCI Class " + pci_cls) : ("Driver: " + driver_name);
+        d.manufacturer = (d.vendor_id == 0x8086) ? "Intel"
+                       : (d.vendor_id == 0x1022) ? "AMD"
+                       : (d.vendor_id == 0x10DE) ? "NVIDIA" : "";
+        list.push_back(std::move(d));
+    }
+    return list;
+}
+
+std::vector<UsbDeviceInfo> detect_usb_devices() {
+    std::vector<UsbDeviceInfo> list;
+    std::error_code ec;
+    std::filesystem::path usb("/sys/bus/usb/devices");
+    if (!std::filesystem::exists(usb, ec)) return list;
+
+    for (const auto& entry : std::filesystem::directory_iterator(usb, ec)) {
+        std::filesystem::path vp = entry.path() / "idVendor";
+        if (!std::filesystem::exists(vp, ec)) continue;
+        UsbDeviceInfo u;
+        u.controller_or_hub = entry.path().filename().string();
+        u.vendor_id = static_cast<uint16_t>(std::strtoul(read_line_trim(vp).c_str(), nullptr, 16));
+        u.product_id = static_cast<uint16_t>(std::strtoul(read_line_trim(entry.path() / "idProduct").c_str(), nullptr, 16));
+        u.speed = read_line_trim(entry.path() / "speed") + " Mbps";
+        u.device_class = read_line_trim(entry.path() / "bDeviceClass");
+        std::string mfg = read_line_trim(entry.path() / "manufacturer");
+        std::string prod = read_line_trim(entry.path() / "product");
+        u.description = mfg.empty() ? prod : (mfg + " " + prod);
+        list.push_back(std::move(u));
+    }
+    return list;
+}
+
+std::vector<NetworkAdapterInfo> detect_network_adapters() {
+    std::vector<NetworkAdapterInfo> list;
+    std::error_code ec;
+    std::filesystem::path net("/sys/class/net");
+    if (!std::filesystem::exists(net, ec)) return list;
+
+    struct ifaddrs* ifa_list = nullptr;
+    getifaddrs(&ifa_list);
+
+    for (const auto& entry : std::filesystem::directory_iterator(net, ec)) {
+        std::string ifname = entry.path().filename().string();
+        if (ifname == "lo") continue;
+
+        NetworkAdapterInfo na;
+        na.friendly_name = ifname;
+        na.description = ifname;
+        na.status = (read_line_trim(entry.path() / "operstate") == "up") ? "Up" : "Down";
+        na.mac_address = read_line_trim(entry.path() / "address");
+        na.type = std::filesystem::exists(entry.path() / "wireless", ec) ? "Wi-Fi (IEEE 802.11)" : "Ethernet";
+        long spd_mbps = std::atol(read_line_trim(entry.path() / "speed").c_str());
+        if (spd_mbps > 0) {
+            na.tx_speed_bps = static_cast<uint64_t>(spd_mbps) * 1'000'000ULL;
+            na.rx_speed_bps = na.tx_speed_bps;
+        }
+        for (struct ifaddrs* ifa = ifa_list; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || !ifa->ifa_name || ifname != ifa->ifa_name) continue;
+            char ip_buf[INET6_ADDRSTRLEN]{};
+            if (ifa->ifa_addr->sa_family == AF_INET) {
+                auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
+                inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf));
+                na.ip_addresses.emplace_back(ip_buf);
+            } else if (ifa->ifa_addr->sa_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(ifa->ifa_addr);
+                inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf));
+                na.ip_addresses.emplace_back(ip_buf);
+            }
+        }
+        list.push_back(std::move(na));
+    }
+    if (ifa_list) freeifaddrs(ifa_list);
+    return list;
+}
+
+#endif // _WIN32
 
 } // namespace
 

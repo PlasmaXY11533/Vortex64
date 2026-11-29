@@ -3,10 +3,15 @@
 
 #include "imgui.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#else
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +19,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace vortex64 {
@@ -91,7 +97,7 @@ bool contains_ci(const std::string& haystack, const char* needle) {
 
 } // namespace
 
-void Vortex64App::initialize(HWND main_hwnd, HINSTANCE hinst, bool force_load_driver, bool smoke_test) {
+void Vortex64App::initialize(v64_wnd_t main_hwnd, v64_inst_t hinst, bool force_load_driver, bool smoke_test) {
     main_hwnd_ = main_hwnd;
     hinst_ = hinst;
     is_elevated_ = DriverInterface::is_process_elevated();
@@ -122,14 +128,19 @@ void Vortex64App::initialize(HWND main_hwnd, HINSTANCE hinst, bool force_load_dr
 
     status_banner_ = tr("Инициализация драйвера и оборудования...", "Initializing driver & hardware...");
     start_async_hardware_init(force_load_driver || settings_.auto_load_driver);
+    if (settings_.auto_check_updates) {
+        start_update_check();
+    }
 }
 
 void Vortex64App::shutdown() {
     monitor_diag_.close();
     hw_cancel_.store(true);
+    update_cancel_.store(true);
     stop_telemetry_worker();
     if (hw_thread_.joinable()) hw_thread_.join();
     if (audit_thread_.joinable()) audit_thread_.join();
+    if (update_thread_.joinable()) update_thread_.join();
 
     net_stability_.stop();
     bench_cancel_.store(true);
@@ -313,6 +324,7 @@ void Vortex64App::sync_ui_snapshots() {
     }
 }
 
+#ifdef _WIN32
 void Vortex64App::handle_tray_message(LPARAM lparam) {
     if (lparam == WM_LBUTTONDBLCLK) {
         ShowWindow(main_hwnd_, SW_RESTORE);
@@ -321,6 +333,7 @@ void Vortex64App::handle_tray_message(LPARAM lparam) {
         tray_.show_context_menu(main_hwnd_, sensor_mgr_.osd_config().enabled);
     }
 }
+#endif
 
 void Vortex64App::toggle_osd_from_tray() {
     OsdConfig cfg_copy{};
@@ -354,10 +367,12 @@ void Vortex64App::apply_theme_and_scale() {
         effective_light_theme_ = (mode == ThemeMode::Light);
     }
 
+#ifdef _WIN32
     if (main_hwnd_) {
         BOOL dark_title = effective_light_theme_ ? FALSE : TRUE;
         DwmSetWindowAttribute(main_hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark_title, sizeof(dark_title));
     }
+#endif
 
     ImGuiIO& io = ImGui::GetIO();
     io.FontGlobalScale = static_cast<float>(settings_.ui_scale_percent) / 100.0f;
@@ -626,6 +641,7 @@ void Vortex64App::render_top_toolbar() {
 
     ImGui::SameLine();
     if (!driver_connected_) {
+#ifdef _WIN32
         if (ImGui::Button(tr("Подключить hwaccess.sys", "Load hwaccess.sys"))) {
             if (!is_elevated_) {
                 wchar_t exe_path[MAX_PATH]{};
@@ -646,6 +662,11 @@ void Vortex64App::render_top_toolbar() {
                 start_async_hardware_init(true);
             }
         }
+#else
+        if (ImGui::Button(tr("Подключить /dev/cpu/msr", "Attach Kernel MSR"))) {
+            start_async_hardware_init(true);
+        }
+#endif
     } else {
         if (ImGui::Button(tr("Отключить драйвер", "Disconnect Driver"))) {
             stop_telemetry_worker();
@@ -668,6 +689,25 @@ void Vortex64App::render_top_toolbar() {
     ImGui::SameLine();
     if (ImGui::Button(tr("Отчёт...", "Report..."))) {
         active_page_ = NavPage::ReportWizard;
+    }
+
+    {
+        UpdateCheckResult upd_snap;
+        {
+            std::lock_guard<std::mutex> lk(update_mutex_);
+            upd_snap = update_result_;
+        }
+        if (upd_snap.update_available) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.19f, 0.82f, 0.35f, 0.20f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.19f, 0.82f, 0.35f, 0.35f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.24f, 0.88f, 0.45f, 1.0f));
+            std::string pill = tr("Обновление ", "Update ") + upd_snap.latest_tag;
+            if (ImGui::SmallButton(pill.c_str())) {
+                active_page_ = NavPage::Roadmap;
+            }
+            ImGui::PopStyleColor(3);
+        }
     }
 
     ImGui::SameLine();
@@ -877,6 +917,8 @@ void Vortex64App::render_settings_modal() {
                         &draft_settings_.minimize_to_tray);
         ImGui::Checkbox(tr("Кнопка \"Закрыть\" сворачивает окно в область уведомлений", "Close button minimizes to notification area"),
                         &draft_settings_.close_to_tray);
+        ImGui::Checkbox(tr("Автоматически проверять обновления на GitHub при запуске", "Automatically check GitHub Releases for updates on startup"),
+                        &draft_settings_.auto_check_updates);
 
         ImGui::Spacing();
         ImGui::TextUnformatted(tr("При запуске Vortex64:", "When Vortex64 starts:"));
@@ -1135,12 +1177,33 @@ void Vortex64App::render_summary_page() {
     if (font_title_) ImGui::PopFont();
     ImGui::Spacing();
 
+    uint64_t total_phys_bytes = 0, avail_phys_bytes = 0;
+    unsigned long mem_load_pct = 0;
+#ifdef _WIN32
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);
     GlobalMemoryStatusEx(&mem);
+    total_phys_bytes = mem.ullTotalPhys;
+    avail_phys_bytes = mem.ullAvailPhys;
+    mem_load_pct = mem.dwMemoryLoad;
+#else
+    {
+        std::ifstream mi("/proc/meminfo");
+        std::string key;
+        uint64_t val = 0;
+        std::string unit;
+        while (mi >> key >> val >> unit) {
+            if (key == "MemTotal:") total_phys_bytes = val * 1024ULL;
+            else if (key == "MemAvailable:") avail_phys_bytes = val * 1024ULL;
+        }
+        if (total_phys_bytes > 0) {
+            mem_load_pct = static_cast<unsigned long>(((total_phys_bytes - avail_phys_bytes) * 100ULL) / total_phys_bytes);
+        }
+    }
+#endif
 
-    double total_gb = static_cast<double>(mem.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
-    double used_gb = static_cast<double>(mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
+    double total_gb = static_cast<double>(total_phys_bytes) / (1024.0 * 1024.0 * 1024.0);
+    double used_gb = static_cast<double>(total_phys_bytes > avail_phys_bytes ? total_phys_bytes - avail_phys_bytes : 0ULL) / (1024.0 * 1024.0 * 1024.0);
 
     // Pull live CPU load/temp if polled
     double cpu_temp = -1.0, cpu_load = -1.0;
@@ -1201,11 +1264,15 @@ void Vortex64App::render_summary_page() {
 
     ImGui::Spacing();
 
+    char comp_utf8[128]{};
+#ifdef _WIN32
     wchar_t comp_name[MAX_COMPUTERNAME_LENGTH + 1]{};
     DWORD comp_len = MAX_COMPUTERNAME_LENGTH + 1;
     GetComputerNameW(comp_name, &comp_len);
-    char comp_utf8[128]{};
     WideCharToMultiByte(CP_UTF8, 0, comp_name, -1, comp_utf8, sizeof(comp_utf8), nullptr, nullptr);
+#else
+    gethostname(comp_utf8, sizeof(comp_utf8) - 1);
+#endif
 
     begin_kv_table("SummaryTable", scale);
     kv_row(tr("Имя компьютера", "Computer Name"), comp_utf8);
@@ -1217,9 +1284,9 @@ void Vortex64App::render_summary_page() {
     kv_row(tr("Системная плата", "Motherboard"), smbios_.baseboard.manufacturer + " " + smbios_.baseboard.product);
     kv_row("BIOS", smbios_.bios.vendor + " " + smbios_.bios.version + " (" + smbios_.bios.release_date + ")");
     kv_row_fmt(tr("Оперативная память", "Physical Memory"), "%.2f GB Total / %.2f GB Free (%lu%% used)",
-               static_cast<double>(mem.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0),
-               static_cast<double>(mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0),
-               mem.dwMemoryLoad);
+               total_gb,
+               static_cast<double>(avail_phys_bytes) / (1024.0 * 1024.0 * 1024.0),
+               mem_load_pct);
 
     for (size_t i = 0; i < gpu_display_.gpus.size(); ++i) {
         const auto& g = gpu_display_.gpus[i];
@@ -2287,9 +2354,18 @@ void Vortex64App::render_audit_os_battery_page() {
     kv_row(tr("Архитектура", "Architecture"), audit_.os.architecture);
     kv_row(tr("Компьютер / Пользователь", "Computer / User"), audit_.os.computer_name + " / " + audit_.os.user_name);
     kv_row(tr("Дата установки", "Install Date"), audit_.os.install_date);
-    uint64_t up = GetTickCount64() / 1000ULL;
+    uint64_t up = 0;
+#ifdef _WIN32
+    up = GetTickCount64() / 1000ULL;
+#else
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0 && si.uptime > 0) up = static_cast<uint64_t>(si.uptime);
+#endif
     kv_row_fmt(tr("Время работы", "Uptime"), "%llud %02lluh %02llum %02llus",
-               up / 86400ULL, (up % 86400ULL) / 3600ULL, (up % 3600ULL) / 60ULL, up % 60ULL);
+               static_cast<unsigned long long>(up / 86400ULL),
+               static_cast<unsigned long long>((up % 86400ULL) / 3600ULL),
+               static_cast<unsigned long long>((up % 3600ULL) / 60ULL),
+               static_cast<unsigned long long>(up % 60ULL));
     ImGui::EndTable();
 
     ImGui::Spacing();
@@ -3280,6 +3356,7 @@ void Vortex64App::render_report_wizard_page() {
     ImGui::InputText(tr("Путь сохранения", "Output Path"), report_path_buf_, sizeof(report_path_buf_));
     ImGui::SameLine();
     if (ImGui::Button(tr("Обзор...", "Browse..."))) {
+#ifdef _WIN32
         wchar_t wpath[MAX_PATH]{};
         std::filesystem::path init_p(report_path_buf_);
         std::wstring winit = init_p.wstring();
@@ -3309,6 +3386,24 @@ void Vortex64App::render_report_wizard_page() {
             report_format_idx_ = static_cast<int>(det_fmt);
             std::snprintf(report_path_buf_, sizeof(report_path_buf_), "%s", chosen.string().c_str());
         }
+#else
+        std::string cmd = "zenity --file-selection --save --confirm-overwrite --filename=\""
+            + std::string(report_path_buf_) + "\" 2>/dev/null";
+        FILE* fp = popen(cmd.c_str(), "r");
+        if (fp) {
+            char buf[512]{};
+            if (std::fgets(buf, sizeof(buf), fp)) {
+                std::string s(buf);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                if (!s.empty()) {
+                    std::filesystem::path chosen(s);
+                    report_format_idx_ = static_cast<int>(ReportEngine::detect_format_from_path(chosen));
+                    std::snprintf(report_path_buf_, sizeof(report_path_buf_), "%s", chosen.string().c_str());
+                }
+            }
+            pclose(fp);
+        }
+#endif
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("Сбросить имя", "Default Name"))) {
@@ -3353,13 +3448,24 @@ void Vortex64App::render_report_wizard_page() {
     if (!report_last_path_.empty()) {
         ImGui::SameLine();
         if (ImGui::Button(tr("Открыть файл", "Open File"))) {
+#ifdef _WIN32
             std::wstring wp = std::filesystem::path(report_last_path_).wstring();
             ShellExecuteW(main_hwnd_, L"open", wp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+            std::string cmd = "xdg-open \"" + report_last_path_ + "\" >/dev/null 2>&1 &";
+            (void)std::system(cmd.c_str());
+#endif
         }
         ImGui::SameLine();
         if (ImGui::Button(tr("Открыть папку", "Open Folder"))) {
+#ifdef _WIN32
             std::wstring wp = L"/select,\"" + std::filesystem::path(report_last_path_).wstring() + L"\"";
             ShellExecuteW(main_hwnd_, L"open", L"explorer.exe", wp.c_str(), nullptr, SW_SHOWNORMAL);
+#else
+            std::string dir = std::filesystem::path(report_last_path_).parent_path().string();
+            std::string cmd = "xdg-open \"" + dir + "\" >/dev/null 2>&1 &";
+            (void)std::system(cmd.c_str());
+#endif
         }
     }
 
@@ -3389,15 +3495,153 @@ void Vortex64App::render_report_wizard_page() {
     }
 }
 
+void Vortex64App::start_update_check() {
+    if (update_checking_.load() || update_downloading_.load()) return;
+    if (update_thread_.joinable()) update_thread_.join();
+    update_checking_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        update_stage_ = tr("Проверка обновлений на GitHub...", "Checking GitHub Releases...");
+        update_install_msg_.clear();
+    }
+    update_thread_ = std::thread([this]() {
+        auto res = AutoUpdater::check_for_updates();
+        {
+            std::lock_guard<std::mutex> lk(update_mutex_);
+            update_result_ = std::move(res);
+            update_stage_.clear();
+        }
+        update_checking_.store(false);
+    });
+}
+
+void Vortex64App::start_update_install() {
+    if (update_checking_.load() || update_downloading_.load()) return;
+    ReleaseAssetInfo asset;
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        asset = update_result_.matched_asset;
+    }
+    if (asset.download_url.empty()) return;
+
+    if (update_thread_.joinable()) update_thread_.join();
+    update_cancel_.store(false);
+    update_downloading_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        update_progress_ = 0.0f;
+        update_stage_ = tr("Загрузка пакета обновления...", "Downloading update package...");
+        update_install_msg_.clear();
+    }
+    update_thread_ = std::thread([this, asset]() {
+        std::string msg;
+        bool should_exit = false;
+        bool ok = AutoUpdater::download_and_install(
+            asset,
+            update_cancel_,
+            [this](float p, const std::string& st) {
+                std::lock_guard<std::mutex> lk(update_mutex_);
+                update_progress_ = p;
+                update_stage_ = st;
+            },
+            msg,
+            should_exit
+        );
+        {
+            std::lock_guard<std::mutex> lk(update_mutex_);
+            update_install_msg_ = msg.empty() ? (ok ? "Update staged." : "Update failed.") : msg;
+            update_stage_.clear();
+        }
+        update_downloading_.store(false);
+        if (ok && should_exit) {
+            exit_requested_.store(true);
+        }
+    });
+}
+
 void Vortex64App::render_roadmap_page() {
-    ImGui::TextColored(ImVec4(0.40f, 0.78f, 1.0f, 1.0f), "%s", tr("Прогресс разработки Vortex64", "Vortex64 Implementation Progress"));
+    float scale = ImGui::GetIO().FontGlobalScale;
+    ImVec4 hdr_col = effective_light_theme_ ? ImVec4(0.08f, 0.36f, 0.72f, 1.0f) : ImVec4(0.45f, 0.78f, 1.0f, 1.0f);
+
+    ImGui::TextColored(hdr_col, "%s", tr("Обновления с GitHub и версия", "GitHub Auto-Updater & Version"));
     ImGui::Separator();
-    ImGui::BulletText("Phase 1: Ring-0 Driver (hwaccess.sys), DriverInterface, Signing Script [DONE]");
+    ImGui::Text("Vortex64 v%s  |  GitHub: %s/%s",
+                VORTEX64_VERSION_STR, VORTEX64_GITHUB_OWNER, VORTEX64_GITHUB_REPO);
+
+    bool checking = update_checking_.load();
+    bool downloading = update_downloading_.load();
+    UpdateCheckResult res_copy;
+    float prog_copy = 0.0f;
+    std::string stage_copy;
+    std::string msg_copy;
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        res_copy = update_result_;
+        prog_copy = update_progress_;
+        stage_copy = update_stage_;
+        msg_copy = update_install_msg_;
+    }
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(checking || downloading);
+    if (ImGui::Button(tr("Проверить обновления (GitHub)", "Check for Updates (GitHub)"))) {
+        start_update_check();
+    }
+    ImGui::EndDisabled();
+
+    if (res_copy.update_available && !res_copy.matched_asset.download_url.empty()) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(checking || downloading);
+        if (ImGui::Button(tr("Скачать и установить обновление", "Download & Install Update"))) {
+            start_update_install();
+        }
+        ImGui::EndDisabled();
+    }
+
+    if (downloading) {
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Отмена", "Cancel"))) {
+            update_cancel_.store(true);
+        }
+        ImGui::ProgressBar(prog_copy, ImVec2(320.0f * scale, 0.0f), stage_copy.c_str());
+    } else if (checking) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", stage_copy.c_str());
+    }
+
+    if (res_copy.checked) {
+        if (!res_copy.success) {
+            ImGui::TextColored(ImVec4(1.0f, 0.40f, 0.40f, 1.0f), "%s: %s",
+                               tr("Ошибка проверки", "Check failed"), res_copy.error_msg.c_str());
+        } else if (res_copy.update_available) {
+            ImGui::TextColored(ImVec4(0.24f, 0.88f, 0.45f, 1.0f), "%s %s (%s: %s)",
+                               tr("Доступна новая версия:", "New version available:"),
+                               res_copy.latest_tag.c_str(),
+                               tr("пакет", "package"),
+                               res_copy.matched_asset.name.empty() ? "source/release" : res_copy.matched_asset.name.c_str());
+            if (!res_copy.release_notes.empty()) {
+                ImGui::TextWrapped("%s", res_copy.release_notes.c_str());
+            }
+        } else {
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s (%s)",
+                               tr("Установлена актуальная версия.", "You are running the latest version."),
+                               res_copy.latest_tag.c_str());
+        }
+    }
+    if (!msg_copy.empty()) {
+        ImGui::TextWrapped("%s", msg_copy.c_str());
+    }
+
+    ImGui::Spacing();
+    ImGui::Spacing();
+    ImGui::TextColored(hdr_col, "%s", tr("Прогресс разработки Vortex64", "Vortex64 Implementation Progress"));
+    ImGui::Separator();
+    ImGui::BulletText("Phase 1: Ring-0 Driver (hwaccess.sys) / Linux /dev/cpu/msr & /dev/port [DONE]");
     ImGui::BulletText("Phase 2: CPUID, SMBIOS/ACPI, Memory/SPD, GPU/EDID, S.M.A.R.T., PCI/USB/Network [DONE]");
-    ImGui::BulletText("Phase 3: Real-Time Sensors, Super I/O, DTS/RAPL, SHM/RTSS, CSV/HTML, Alerts, SensorPanel, HTTP, Tray/OSD [DONE]");
-    ImGui::BulletText("Phase 4: Software, OS, Services, Drivers, Startup, Updates, Certs, Security & Battery Audit [DONE]");
-    ImGui::BulletText("Phase 5: Cache/Memory, CPU/FPU, GPGPU, Disk Benchmarks, Stability Stress Test & Monitor Diagnostics [DONE]");
-    ImGui::BulletText("Phase 6: Report Wizard (TXT/HTML/XML/CSV/INI) & Silent CLI [DONE]");
+    ImGui::BulletText("Phase 3: Real-Time Sensors, Super I/O, hwmon, SHM/RTSS, CSV/HTML, Alerts, SensorPanel, HTTP, OSD [DONE]");
+    ImGui::BulletText("Phase 4: Software, OS, Services, Drivers, Startup, Pacman/Updates, Certs, Security & Battery [DONE]");
+    ImGui::BulletText("Phase 5: Cache/Memory, CPU/FPU, GPGPU, Disk, Network Speed/Stability, Stress & Monitor Diag [DONE]");
+    ImGui::BulletText("Phase 6: Report Wizard (TXT/HTML/XML/CSV/INI), Silent CLI, Arch Linux Port & GitHub Auto-Updater [DONE]");
 }
 
 } // namespace vortex64

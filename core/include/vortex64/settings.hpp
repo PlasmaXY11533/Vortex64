@@ -32,6 +32,7 @@ struct AppSettings {
     bool auto_refresh_clocks = true;
     bool enable_smbus_spd = true;
     bool enable_ecam_pci = true;
+    bool auto_check_updates = true;
 
     StartupWindowMode startup_window_mode = StartupWindowMode::ShowMain;
     ThemeMode theme_mode = ThemeMode::AutoWindows;

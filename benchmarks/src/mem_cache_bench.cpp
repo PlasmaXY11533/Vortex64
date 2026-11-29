@@ -1,10 +1,17 @@
 #include "vortex64/mem_cache_bench.hpp"
 #include "vortex64/cpu_detect.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <cstdlib>
+#endif
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <numeric>
@@ -16,8 +23,42 @@ namespace vortex64 {
 
 namespace {
 
-double qpc_seconds(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq) {
-    return static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
+void* v64_alloc_rw(size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 64, std::max<size_t>(64, bytes)) != 0) return nullptr;
+    return p;
+#endif
+}
+
+void v64_free_rw(void* p) {
+    if (!p) return;
+#ifdef _WIN32
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    std::free(p);
+#endif
+}
+
+void v64_pin_thread(uint32_t t) {
+#ifdef _WIN32
+    SetThreadAffinityMask(GetCurrentThread(), (t < 64) ? (DWORD_PTR(1) << t) : DWORD_PTR(0));
+#else
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(t % CPU_SETSIZE, &cpuset);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
+}
+
+inline void v64_cpu_relax() {
+#ifdef _WIN32
+    YieldProcessor();
+#else
+    __builtin_ia32_pause();
+#endif
 }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -136,7 +177,7 @@ void copy_loop_sse2(uint8_t* dst, const uint8_t* src, size_t bytes, uint64_t ite
 double measure_pointer_chase_ns(size_t working_set_bytes, uint64_t steps) {
     constexpr size_t kStride = 64;
     size_t nodes = std::max<size_t>(16, working_set_bytes / kStride);
-    void* raw = VirtualAlloc(nullptr, nodes * kStride, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* raw = v64_alloc_rw(nodes * kStride);
     if (!raw) return 0.0;
 
     auto* base = static_cast<uint8_t*>(raw);
@@ -161,9 +202,7 @@ double measure_pointer_chase_ns(size_t working_set_bytes, uint64_t steps) {
         cur = *reinterpret_cast<void* const volatile*>(cur);
     }
 
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
+    auto t0 = std::chrono::steady_clock::now();
     std::atomic_signal_fence(std::memory_order_seq_cst);
 
     void* p = const_cast<void*>(cur);
@@ -176,10 +215,10 @@ double measure_pointer_chase_ns(size_t working_set_bytes, uint64_t steps) {
 #endif
     cur = p;
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    QueryPerformanceCounter(&t1);
+    auto t1 = std::chrono::steady_clock::now();
 
-    VirtualFree(raw, 0, MEM_RELEASE);
-    double secs = qpc_seconds(t0, t1, freq);
+    v64_free_rw(raw);
+    double secs = std::chrono::duration<double>(t1 - t0).count();
     return (secs > 0.0) ? ((secs * 1e9) / static_cast<double>(steps)) : 0.0;
 }
 
@@ -197,9 +236,9 @@ double run_bandwidth_tier(
     };
     std::vector<ThreadBuf> bufs(threads);
     for (uint32_t t = 0; t < threads; ++t) {
-        bufs[t].a = static_cast<uint8_t*>(VirtualAlloc(nullptr, per_thread_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        bufs[t].a = static_cast<uint8_t*>(v64_alloc_rw(per_thread_bytes));
         if (op == 2) {
-            bufs[t].b = static_cast<uint8_t*>(VirtualAlloc(nullptr, per_thread_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            bufs[t].b = static_cast<uint8_t*>(v64_alloc_rw(per_thread_bytes));
         }
         if (bufs[t].a) std::memset(bufs[t].a, 0x5A, per_thread_bytes);
         if (bufs[t].b) std::memset(bufs[t].b, 0xA5, per_thread_bytes);
@@ -213,10 +252,10 @@ double run_bandwidth_tier(
     pool.reserve(threads);
     for (uint32_t t = 0; t < threads; ++t) {
         pool.emplace_back([&, t]() {
-            SetThreadAffinityMask(GetCurrentThread(), (t < 64) ? (DWORD_PTR(1) << t) : DWORD_PTR(0));
+            v64_pin_thread(t);
             ready.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire)) {
-                YieldProcessor();
+                v64_cpu_relax();
             }
             if (op == 0) {
                 uint64_t r = use_avx2
@@ -234,23 +273,21 @@ double run_bandwidth_tier(
     }
 
     while (ready.load(std::memory_order_acquire) < threads) {
-        Sleep(0);
+        std::this_thread::yield();
     }
 
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
+    auto t0 = std::chrono::steady_clock::now();
     go.store(true, std::memory_order_release);
 
     for (auto& th : pool) th.join();
-    QueryPerformanceCounter(&t1);
+    auto t1 = std::chrono::steady_clock::now();
 
     for (auto& tb : bufs) {
-        if (tb.a) VirtualFree(tb.a, 0, MEM_RELEASE);
-        if (tb.b) VirtualFree(tb.b, 0, MEM_RELEASE);
+        if (tb.a) v64_free_rw(tb.a);
+        if (tb.b) v64_free_rw(tb.b);
     }
 
-    double secs = std::max(1e-6, qpc_seconds(t0, t1, freq));
+    double secs = std::max(1e-6, std::chrono::duration<double>(t1 - t0).count());
     double total_mb = (static_cast<double>(threads) * static_cast<double>(per_thread_bytes) * static_cast<double>(iters))
                     / (1024.0 * 1024.0);
     if (op == 2) total_mb *= 1.0; // copy measured as logical payload MB/s (AIDA64 convention)

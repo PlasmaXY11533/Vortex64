@@ -1,5 +1,6 @@
 #include "vortex64/software_audit.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -7,6 +8,13 @@
 #include <taskschd.h>
 #include <wbemidl.h>
 #include <comdef.h>
+#else
+#include <filesystem>
+#include <fstream>
+#include <sys/utsname.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -16,6 +24,8 @@
 #include <set>
 
 namespace vortex64 {
+
+#ifdef _WIN32
 
 namespace {
 
@@ -596,6 +606,246 @@ std::vector<CertificateEntry> SoftwareAuditDetector::detect_certificates() {
     collect_cert_store(CERT_SYSTEM_STORE_CURRENT_USER,  "CurrentUser",  L"MY", "My", out);
     return out;
 }
+
+#else // Arch Linux / POSIX software audit
+
+namespace {
+
+std::string trim_copy(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    return s;
+}
+
+std::string read_first_line(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    std::string s;
+    if (std::getline(f, s)) return trim_copy(s);
+    return {};
+}
+
+} // namespace
+
+OsSummaryInfo SoftwareAuditDetector::detect_os_summary() {
+    OsSummaryInfo os;
+    std::ifstream rel("/etc/os-release");
+    std::string line;
+    while (std::getline(rel, line)) {
+        if (line.rfind("PRETTY_NAME=", 0) == 0) {
+            std::string v = line.substr(12);
+            if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+            os.product_name = v;
+        } else if (line.rfind("BUILD_ID=", 0) == 0) {
+            os.display_version = line.substr(9);
+        }
+    }
+    if (os.product_name.empty()) os.product_name = "Arch Linux";
+
+    struct utsname uts{};
+    if (uname(&uts) == 0) {
+        os.build_number = uts.release;
+        os.architecture = uts.machine;
+        os.computer_name = uts.nodename;
+    }
+    const char* user = std::getenv("USER");
+    os.user_name = user ? user : "unknown";
+
+    std::ifstream upf("/proc/uptime");
+    double up_sec = 0.0;
+    if (upf >> up_sec) os.uptime_seconds = static_cast<uint64_t>(up_sec);
+
+    std::error_code ec;
+    if (std::filesystem::exists("/var/log/pacman.log", ec)) {
+        std::ifstream plog("/var/log/pacman.log");
+        if (std::getline(plog, line) && line.size() >= 20 && line.front() == '[') {
+            auto rb = line.find(']');
+            if (rb != std::string::npos) os.install_date = line.substr(1, rb - 1);
+        }
+    }
+    return os;
+}
+
+std::vector<ProcessEntry> SoftwareAuditDetector::detect_processes() {
+    std::vector<ProcessEntry> out;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+        std::string pid_str = entry.path().filename().string();
+        if (pid_str.empty() || !std::isdigit(static_cast<unsigned char>(pid_str[0]))) continue;
+        uint32_t pid = static_cast<uint32_t>(std::strtoul(pid_str.c_str(), nullptr, 10));
+
+        ProcessEntry pe;
+        pe.pid = pid;
+        pe.name = read_first_line(entry.path() / "comm");
+        pe.arch = "x86_64";
+
+        std::ifstream st(entry.path() / "status");
+        std::string line;
+        while (std::getline(st, line)) {
+            if (line.rfind("PPid:", 0) == 0) pe.parent_pid = static_cast<uint32_t>(std::strtoul(line.c_str() + 5, nullptr, 10));
+            else if (line.rfind("Threads:", 0) == 0) pe.thread_count = static_cast<uint32_t>(std::strtoul(line.c_str() + 8, nullptr, 10));
+            else if (line.rfind("VmRSS:", 0) == 0) {
+                uint64_t kb = std::strtoull(line.c_str() + 6, nullptr, 10);
+                pe.working_set_mb = static_cast<double>(kb) / 1024.0;
+            }
+        }
+        char exe_buf[512]{};
+        ssize_t n = readlink((entry.path() / "exe").c_str(), exe_buf, sizeof(exe_buf) - 1);
+        if (n > 0) pe.image_path.assign(exe_buf, static_cast<size_t>(n));
+        out.push_back(std::move(pe));
+    }
+    std::sort(out.begin(), out.end(), [](const ProcessEntry& a, const ProcessEntry& b) {
+        return a.working_set_mb > b.working_set_mb;
+    });
+    return out;
+}
+
+void SoftwareAuditDetector::detect_services_and_drivers(
+    std::vector<ServiceOrDriverEntry>& out_services,
+    std::vector<ServiceOrDriverEntry>& out_drivers
+) {
+    out_services.clear();
+    out_drivers.clear();
+
+    // Systemd services
+    FILE* fp = popen("systemctl list-units --type=service --all --no-pager --plain --no-legend 2>/dev/null", "r");
+    if (fp) {
+        char buf[1024]{};
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            std::string line = trim_copy(buf);
+            if (line.empty()) continue;
+            auto sp1 = line.find(' ');
+            if (sp1 == std::string::npos) continue;
+            ServiceOrDriverEntry se;
+            se.name = line.substr(0, sp1);
+            if (line.find(" active ") != std::string::npos) se.state = "Running";
+            else if (line.find(" failed ") != std::string::npos) se.state = "Failed";
+            else se.state = "Inactive";
+            se.display_name = trim_copy(line.substr(sp1 + 1));
+            se.start_type = "systemd";
+            out_services.push_back(std::move(se));
+        }
+        pclose(fp);
+    }
+
+    // Loaded kernel modules (/proc/modules)
+    std::ifstream mods("/proc/modules");
+    std::string line;
+    while (std::getline(mods, line)) {
+        auto sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        ServiceOrDriverEntry dr;
+        dr.name = line.substr(0, sp);
+        dr.display_name = dr.name;
+        dr.state = "Running";
+        dr.start_type = "Kernel Module";
+        dr.is_driver = true;
+        out_drivers.push_back(std::move(dr));
+    }
+}
+
+std::vector<StartupEntry> SoftwareAuditDetector::detect_startup_items() {
+    std::vector<StartupEntry> out;
+    std::error_code ec;
+    const char* home = std::getenv("HOME");
+    std::vector<std::filesystem::path> dirs = {"/etc/xdg/autostart"};
+    if (home) dirs.push_back(std::filesystem::path(home) / ".config/autostart");
+
+    for (const auto& d : dirs) {
+        if (!std::filesystem::exists(d, ec)) continue;
+        for (const auto& e : std::filesystem::directory_iterator(d, ec)) {
+            if (e.path().extension() != ".desktop") continue;
+            StartupEntry st;
+            st.source = d.string();
+            st.name = e.path().stem().string();
+            std::ifstream f(e.path());
+            std::string line;
+            while (std::getline(f, line)) {
+                if (line.rfind("Name=", 0) == 0) st.name = line.substr(5);
+                else if (line.rfind("Exec=", 0) == 0) st.command = line.substr(5);
+                else if (line.rfind("Hidden=true", 0) == 0) st.enabled = false;
+            }
+            out.push_back(std::move(st));
+        }
+    }
+    return out;
+}
+
+std::vector<InstalledProgramEntry> SoftwareAuditDetector::detect_installed_programs() {
+    std::vector<InstalledProgramEntry> out;
+    std::error_code ec;
+    std::filesystem::path pac("/var/lib/pacman/local");
+    if (!std::filesystem::exists(pac, ec)) return out;
+
+    for (const auto& entry : std::filesystem::directory_iterator(pac, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        std::filesystem::path desc = entry.path() / "desc";
+        if (!std::filesystem::exists(desc, ec)) continue;
+        std::ifstream f(desc);
+        std::string line, section;
+        InstalledProgramEntry pr;
+        while (std::getline(f, line)) {
+            line = trim_copy(line);
+            if (line.empty()) { section.clear(); continue; }
+            if (line.front() == '%' && line.back() == '%') { section = line; continue; }
+            if (section == "%NAME%") pr.name = line;
+            else if (section == "%VERSION%") pr.version = line;
+            else if (section == "%PACKAGER%") pr.publisher = line;
+            else if (section == "%INSTALLDATE%") {
+                time_t ts = static_cast<time_t>(std::strtoll(line.c_str(), nullptr, 10));
+                struct tm tmv{};
+                localtime_r(&ts, &tmv);
+                char dbuf[32]{};
+                std::snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+                pr.install_date = dbuf;
+            }
+        }
+        if (!pr.name.empty()) out.push_back(std::move(pr));
+    }
+    std::sort(out.begin(), out.end(), [](const InstalledProgramEntry& a, const InstalledProgramEntry& b) {
+        return a.name < b.name;
+    });
+    return out;
+}
+
+std::vector<WindowsUpdateEntry> SoftwareAuditDetector::detect_windows_updates() {
+    std::vector<WindowsUpdateEntry> out;
+    struct utsname uts{};
+    if (uname(&uts) == 0) {
+        out.push_back({uts.release, "Running Linux Kernel", uts.version, "pacman"});
+    }
+    return out;
+}
+
+std::vector<EnvVarEntry> SoftwareAuditDetector::detect_environment_vars() {
+    std::vector<EnvVarEntry> out;
+    if (environ) {
+        for (char** env = environ; *env != nullptr; ++env) {
+            std::string entry(*env);
+            auto eq = entry.find('=');
+            if (eq != std::string::npos) {
+                out.push_back({"Process", entry.substr(0, eq), entry.substr(eq + 1)});
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<CertificateEntry> SoftwareAuditDetector::detect_certificates() {
+    std::vector<CertificateEntry> out;
+    std::error_code ec;
+    std::filesystem::path certs("/etc/ssl/certs");
+    if (std::filesystem::exists(certs, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(certs, ec)) {
+            if (entry.path().extension() == ".pem" || entry.path().extension() == ".crt") {
+                out.push_back({"System", "/etc/ssl/certs", entry.path().stem().string(), "CA Store", "-", "-"});
+                if (out.size() >= 256) break;
+            }
+        }
+    }
+    return out;
+}
+
+#endif // _WIN32
 
 SoftwareAuditSnapshot SoftwareAuditDetector::detect_all() {
     SoftwareAuditSnapshot snap;

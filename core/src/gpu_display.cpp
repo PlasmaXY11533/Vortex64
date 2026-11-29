@@ -1,10 +1,15 @@
 #include "vortex64/gpu_display.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <setupapi.h>
 #include <devguid.h>
 #include <initguid.h>
+#else
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +21,7 @@ namespace vortex64 {
 
 namespace {
 
+#ifdef _WIN32
 DEFINE_GUID(V64_GUID_DEVINTERFACE_MONITOR, 0xE6F07B5F, 0xEE97, 0x4A90,
             0xB0, 0x76, 0x33, 0xF5, 0x7B, 0xF4, 0xEA, 0xA7);
 
@@ -27,6 +33,7 @@ std::string wide_to_utf8(const wchar_t* ws) {
     WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
     return out;
 }
+#endif
 
 std::string vendor_name_from_id(uint32_t vid) {
     switch (vid) {
@@ -53,6 +60,7 @@ std::string trim_edid_text(const uint8_t* bytes, size_t len) {
     return s;
 }
 
+#ifdef _WIN32
 // Lightweight runtime NVAPI probe (without requiring external SDK headers)
 void probe_nvidia_nvapi(std::vector<GpuAdapterInfo>& gpus) {
     HMODULE nvapi = LoadLibraryW(L"nvapi64.dll");
@@ -152,6 +160,7 @@ void probe_amd_adl(std::vector<GpuAdapterInfo>& gpus) {
     }
     FreeLibrary(adl);
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -254,6 +263,7 @@ MonitorEdidInfo GpuDisplayDetector::parse_edid_bytes(const std::vector<uint8_t>&
 GpuAndDisplayInfo GpuDisplayDetector::detect() {
     GpuAndDisplayInfo out;
 
+#ifdef _WIN32
     IDXGIFactory1* factory = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr) {
         IDXGIAdapter1* adapter = nullptr;
@@ -311,6 +321,60 @@ GpuAndDisplayInfo GpuDisplayDetector::detect() {
         }
         SetupDiDestroyDeviceInfoList(dev_info);
     }
+#else
+    // Linux DRM sysfs GPU + EDID enumeration
+    auto read_hex_u32 = [](const std::filesystem::path& p) -> uint32_t {
+        std::ifstream f(p);
+        std::string s;
+        if (f >> s) return static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 0));
+        return 0;
+    };
+    auto read_u64 = [](const std::filesystem::path& p) -> uint64_t {
+        std::ifstream f(p);
+        uint64_t v = 0;
+        if (f >> v) return v;
+        return 0;
+    };
+
+    std::error_code ec;
+    std::filesystem::path drm("/sys/class/drm");
+    if (std::filesystem::exists(drm, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(drm, ec)) {
+            std::string name = entry.path().filename().string();
+            // Card entries: card0, card1 (without '-')
+            if (name.rfind("card", 0) == 0 && name.find('-') == std::string::npos) {
+                std::filesystem::path dev = entry.path() / "device";
+                if (!std::filesystem::exists(dev, ec)) continue;
+                GpuAdapterInfo gpu;
+                gpu.vendor_id = read_hex_u32(dev / "vendor");
+                gpu.device_id = read_hex_u32(dev / "device");
+                gpu.vendor_name = vendor_name_from_id(gpu.vendor_id);
+                gpu.revision = read_hex_u32(dev / "revision");
+                uint64_t vram = read_u64(dev / "mem_info_vram_total");
+                if (vram > 0) gpu.dedicated_vram_mb = vram / (1024ULL * 1024ULL);
+
+                char nbuf[128]{};
+                std::snprintf(nbuf, sizeof(nbuf), "%s GPU (0x%04X:0x%04X) [%s]",
+                              gpu.vendor_name.c_str(), gpu.vendor_id, gpu.device_id, name.c_str());
+                gpu.name = nbuf;
+                out.gpus.push_back(std::move(gpu));
+            } else if (name.rfind("card", 0) == 0 && name.find('-') != std::string::npos) {
+                std::filesystem::path edid_p = entry.path() / "edid";
+                std::ifstream ef(edid_p, std::ios::binary | std::ios::ate);
+                if (!ef.is_open()) continue;
+                auto sz = ef.tellg();
+                if (sz >= 128 && sz <= 4096) {
+                    ef.seekg(0, std::ios::beg);
+                    std::vector<uint8_t> edid(static_cast<size_t>(sz));
+                    if (ef.read(reinterpret_cast<char*>(edid.data()), sz)) {
+                        auto mon = parse_edid_bytes(edid, name);
+                        if (!mon.manufacturer_id.empty()) out.monitors.push_back(std::move(mon));
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     return out;
 }

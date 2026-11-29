@@ -12,10 +12,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "Vortex64 targets Windows 10/11 x64 exclusively.")
-endif()
-
 option(VORTEX64_BUILD_TESTS "Build Ring-3 unit & ABI verification tests" ON)
 option(VORTEX64_BUILD_DRIVER_MSBUILD "Attempt to build hwaccess.sys via MSBuild/WDK if available" OFF)
 
@@ -23,12 +19,14 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-add_compile_definitions(
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    UNICODE
-    _UNICODE
-)
+if(WIN32)
+    add_compile_definitions(
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+endif()
 
 if(MSVC)
     add_compile_options(/W4 /WX /permissive- /utf-8)

@@ -1,5 +1,6 @@
 #include "vortex64/software_audit.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
 #include <setupapi.h>
@@ -8,6 +9,11 @@
 #include <wbemidl.h>
 #include <netfw.h>
 #include <initguid.h>
+#else
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +21,8 @@
 #include <cstring>
 
 namespace vortex64 {
+
+#ifdef _WIN32
 
 namespace {
 
@@ -335,5 +343,112 @@ std::vector<BatteryDetailInfo> SoftwareAuditDetector::detect_batteries() {
     SetupDiDestroyDeviceInfoList(bdev);
     return list;
 }
+
+#else // Linux / Arch security & /sys/class/power_supply battery health
+
+namespace {
+
+std::string read_str_trim(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    std::string s;
+    if (std::getline(f, s)) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    }
+    return s;
+}
+
+uint64_t read_u64_val(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    uint64_t v = 0;
+    if (f >> v) return v;
+    return 0;
+}
+
+} // namespace
+
+SecurityAuditInfo SoftwareAuditDetector::detect_security_audit() {
+    SecurityAuditInfo sec;
+    sec.uac_enabled = (geteuid() != 0);
+    sec.uac_summary = (geteuid() == 0) ? "Running as root (UID 0)" : "Standard user (sudo/polkit gated)";
+
+    std::string lsm = read_str_trim("/sys/kernel/security/lsm");
+    sec.defender_summary = lsm.empty() ? "No LSM active" : ("Linux LSM: " + lsm);
+    sec.defender_service_running = !lsm.empty();
+    sec.defender_realtime_enabled = (lsm.find("apparmor") != std::string::npos || lsm.find("selinux") != std::string::npos);
+
+    auto fw_active = [](const char* unit) -> bool {
+        std::string cmd = std::string("systemctl is-active --quiet ") + unit + " 2>/dev/null";
+        return std::system(cmd.c_str()) == 0;
+    };
+    bool fw = fw_active("ufw") || fw_active("nftables") || fw_active("firewalld");
+    sec.firewall_domain = fw;
+    sec.firewall_private = fw;
+    sec.firewall_public = fw;
+
+    std::error_code ec;
+    std::filesystem::path efivars("/sys/firmware/efi/efivars");
+    if (std::filesystem::exists(efivars, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(efivars, ec)) {
+            if (entry.path().filename().string().rfind("SecureBoot-", 0) == 0) {
+                std::ifstream f(entry.path(), std::ios::binary);
+                uint8_t buf[5]{};
+                if (f.read(reinterpret_cast<char*>(buf), 5) && buf[4] == 1) {
+                    sec.secure_boot_enabled = true;
+                }
+                break;
+            }
+        }
+    }
+
+    std::filesystem::path blk("/sys/block");
+    if (std::filesystem::exists(blk, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(blk, ec)) {
+            if (entry.path().filename().string().rfind("dm-", 0) == 0) {
+                std::string dm_name = read_str_trim(entry.path() / "dm/name");
+                std::string uuid = read_str_trim(entry.path() / "dm/uuid");
+                if (uuid.rfind("CRYPT-", 0) == 0) {
+                    sec.bitlocker_volumes.push_back({"/dev/mapper/" + dm_name, "LUKS Encrypted", "Active"});
+                }
+            }
+        }
+    }
+    return sec;
+}
+
+std::vector<BatteryDetailInfo> SoftwareAuditDetector::detect_batteries() {
+    std::vector<BatteryDetailInfo> list;
+    std::error_code ec;
+    std::filesystem::path ps("/sys/class/power_supply");
+    if (!std::filesystem::exists(ps, ec)) return list;
+
+    for (const auto& entry : std::filesystem::directory_iterator(ps, ec)) {
+        if (read_str_trim(entry.path() / "type") != "Battery") continue;
+        BatteryDetailInfo info;
+        info.device_name = read_str_trim(entry.path() / "model_name");
+        if (info.device_name.empty()) info.device_name = entry.path().filename().string();
+        info.manufacturer = read_str_trim(entry.path() / "manufacturer");
+        info.serial_number = read_str_trim(entry.path() / "serial_number");
+        info.chemistry = read_str_trim(entry.path() / "technology");
+        info.power_state = read_str_trim(entry.path() / "status");
+
+        uint64_t efd = read_u64_val(entry.path() / "energy_full_design");
+        uint64_t ef = read_u64_val(entry.path() / "energy_full");
+        uint64_t en = read_u64_val(entry.path() / "energy_now");
+        info.designed_capacity_mwh = static_cast<uint32_t>(efd / 1000ULL);
+        info.full_charged_capacity_mwh = static_cast<uint32_t>(ef / 1000ULL);
+        info.current_capacity_mwh = static_cast<uint32_t>(en / 1000ULL);
+        if (efd > 0 && ef <= efd) {
+            info.wear_level_pct = 100.0 * static_cast<double>(efd - ef) / static_cast<double>(efd);
+        }
+        info.cycle_count = static_cast<uint32_t>(read_u64_val(entry.path() / "cycle_count"));
+        info.voltage_v = static_cast<double>(read_u64_val(entry.path() / "voltage_now")) / 1e6;
+        info.rate_w = static_cast<double>(read_u64_val(entry.path() / "power_now")) / 1e6;
+        info.charge_pct = static_cast<double>(read_u64_val(entry.path() / "capacity"));
+        list.push_back(std::move(info));
+    }
+    return list;
+}
+
+#endif // _WIN32
 
 } // namespace vortex64

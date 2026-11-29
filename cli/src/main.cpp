@@ -1,3 +1,4 @@
+#include "vortex64/auto_updater.hpp"
 #include "vortex64/cpu_detect.hpp"
 #include "vortex64/cpu_fpu_bench.hpp"
 #include "vortex64/devices_network.hpp"
@@ -10,8 +11,11 @@
 #include "vortex64/smbios_acpi.hpp"
 #include "vortex64/software_audit.hpp"
 #include "vortex64/storage_smart.hpp"
+#include "vortex64/version.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -20,9 +24,11 @@
 #include <cwchar>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace {
 
+#ifdef _WIN32
 std::string wide_to_utf8(const wchar_t* ws) {
     if (!ws || !*ws) return {};
     int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
@@ -31,6 +37,7 @@ std::string wide_to_utf8(const wchar_t* ws) {
     WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
     return out;
 }
+#endif
 
 std::string to_lower_ascii(std::string s) {
     for (char& ch : s) {
@@ -54,11 +61,13 @@ const char* sensor_cat_label(vortex64::SensorCategory c) {
 
 void print_usage() {
     std::printf(
-        "Vortex64 CLI - Hardware Diagnostics & Silent Reporting\n"
+        "Vortex64 CLI v" VORTEX64_VERSION_STR " - Hardware Diagnostics & Silent Reporting\n"
         "Usage:\n"
         "  vortex64-cli --probe [path/to/hwaccess.sys]   Install/open driver & run read-only probe\n"
         "  vortex64-cli --uninstall                      Stop and remove HwAccessDriver service\n"
         "  vortex64-cli --report [output_path] [options] Generate diagnostics report\n"
+        "  vortex64-cli --check-update                   Check GitHub Releases for updates\n"
+        "  vortex64-cli --version                        Print version and exit\n"
         "\nReport Options:\n"
         "  --out <path>            Explicit output file path\n"
         "  --format <fmt>          txt | html | xml | csv | ini (auto-detected from extension if omitted)\n"
@@ -263,25 +272,47 @@ int run_report_command(const CliReportArgs& args) {
     }
 
     if (!args.silent) {
-        std::printf("[OK] Report written to: %ls\n", out_path.c_str());
+        std::printf("[OK] Report written to: %s\n", out_path.string().c_str());
     }
     return 0;
 }
 
-} // namespace
-
-int wmain(int argc, wchar_t* argv[]) {
-    if (argc < 2) {
+int run_cli_args(const std::vector<std::string>& raw_args) {
+    if (raw_args.size() < 2) {
         print_usage();
         return 0;
     }
 
     CliReportArgs rargs;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = to_lower_ascii(wide_to_utf8(argv[i]));
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+        std::string arg = to_lower_ascii(raw_args[i]);
         if (arg == "--help" || arg == "-h" || arg == "/?") {
             print_usage();
+            return 0;
+        }
+        if (arg == "--version" || arg == "-v") {
+            std::printf("Vortex64 %s\n", VORTEX64_VERSION_STR);
+            return 0;
+        }
+        if (arg == "--check-update") {
+            auto chk = vortex64::AutoUpdater::check_for_updates();
+            if (!chk.success) {
+                std::fprintf(stderr, "[ERR] Update check failed: %s\n", chk.error_msg.c_str());
+                return 1;
+            }
+            if (chk.update_available) {
+                std::printf("[UPDATE] New version available: %s (current: %s)\n",
+                            chk.latest_tag.c_str(), chk.current_version.c_str());
+                if (!chk.matched_asset.name.empty()) {
+                    std::printf("  Package: %s (%s)\n",
+                                chk.matched_asset.name.c_str(), chk.matched_asset.download_url.c_str());
+                }
+                std::printf("  Release page: %s\n", chk.html_url.c_str());
+            } else {
+                std::printf("[OK] Up to date (current: %s, latest: %s)\n",
+                            chk.current_version.c_str(), chk.latest_tag.c_str());
+            }
             return 0;
         }
         if (arg == "--uninstall") {
@@ -291,32 +322,32 @@ int wmain(int argc, wchar_t* argv[]) {
             return 0;
         }
         if (arg == "--probe") {
-            std::filesystem::path drv_path = (i + 1 < argc)
-                ? std::filesystem::path(argv[i + 1])
+            std::filesystem::path drv_path = (i + 1 < raw_args.size())
+                ? std::filesystem::path(raw_args[i + 1])
                 : vortex64::DriverInterface::default_driver_path();
             return run_probe(drv_path);
         }
 
         if (arg == "--report" || arg == "/r") {
             rargs.run_report = true;
-            if (i + 1 < argc) {
-                std::wstring nxt = argv[i + 1];
-                if (!nxt.empty() && nxt[0] != L'-' && nxt[0] != L'/') {
+            if (i + 1 < raw_args.size()) {
+                const std::string& nxt = raw_args[i + 1];
+                if (!nxt.empty() && nxt[0] != '-' && nxt[0] != '/') {
                     rargs.output_path = std::filesystem::path(nxt);
                     ++i;
                 }
             }
-        } else if ((arg == "--out" || arg == "-o") && i + 1 < argc) {
+        } else if ((arg == "--out" || arg == "-o") && i + 1 < raw_args.size()) {
             rargs.run_report = true;
-            rargs.output_path = std::filesystem::path(argv[++i]);
-        } else if ((arg == "--format" || arg == "-f") && i + 1 < argc) {
-            if (!vortex64::ReportEngine::parse_format(wide_to_utf8(argv[++i]), rargs.format)) {
+            rargs.output_path = std::filesystem::path(raw_args[++i]);
+        } else if ((arg == "--format" || arg == "-f") && i + 1 < raw_args.size()) {
+            if (!vortex64::ReportEngine::parse_format(raw_args[++i], rargs.format)) {
                 std::fprintf(stderr, "[ERR] Unknown format. Expected: txt, html, xml, csv, ini.\n");
                 return 1;
             }
             rargs.has_explicit_format = true;
-        } else if ((arg == "--profile" || arg == "-p") && i + 1 < argc) {
-            if (!vortex64::ReportEngine::parse_profile(wide_to_utf8(argv[++i]), rargs.profile)) {
+        } else if ((arg == "--profile" || arg == "-p") && i + 1 < raw_args.size()) {
+            if (!vortex64::ReportEngine::parse_profile(raw_args[++i], rargs.profile)) {
                 std::fprintf(stderr, "[ERR] Unknown profile. Expected: summary, hardware, software, full.\n");
                 return 1;
             }
@@ -359,3 +390,25 @@ int wmain(int argc, wchar_t* argv[]) {
     print_usage();
     return 1;
 }
+
+} // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        args.push_back(wide_to_utf8(argv[i]));
+    }
+    return run_cli_args(args);
+}
+#else
+int main(int argc, char* argv[]) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        args.emplace_back(argv[i] ? argv[i] : "");
+    }
+    return run_cli_args(args);
+}
+#endif

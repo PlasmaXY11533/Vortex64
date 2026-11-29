@@ -1,0 +1,94 @@
+name: Vortex64 CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (CMake)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DVORTEX64_BUILD_TESTS=ON
+          cmake --build build --config Release --parallel
+
+      - name: Run Unit Tests & Smoke Test
+        run: |
+          .\build\bin\Release\vortex64-tests.exe
+          .\build\bin\Release\vortex64-cli.exe --version
+          .\build\bin\Release\vortex64.exe --smoke-test
+
+      - name: Package Windows Zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/vortex64-win64 | Out-Null
+          Copy-Item build/bin/Release/vortex64.exe dist/vortex64-win64/
+          Copy-Item build/bin/Release/vortex64-cli.exe dist/vortex64-win64/
+          Compress-Archive -Path dist/vortex64-win64/* -DestinationPath vortex64-win64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: vortex64-win64
+          path: vortex64-win64.zip
+
+  build-archlinux:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake ninja gcc sdl2 libglvnd curl libx11 git xvfb-run
+
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (CMake)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DVORTEX64_BUILD_TESTS=ON
+          cmake --build build --parallel
+
+      - name: Run Unit Tests & Smoke Test
+        run: |
+          ./build/bin/vortex64-tests
+          ./build/bin/vortex64-cli --version
+          xvfb-run -a ./build/bin/vortex64 --smoke-test
+
+      - name: Package Linux Tarball
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist/vortex64-linux-x86_64
+          cp build/bin/vortex64 build/bin/vortex64-cli packaging/arch/vortex64.desktop dist/vortex64-linux-x86_64/
+          tar -C dist -czf vortex64-linux-x86_64.tar.gz vortex64-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: vortex64-linux
+          path: vortex64-linux-x86_64.tar.gz
+
+  release:
+    needs: [ build-windows, build-archlinux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/vortex64-win64.zip
+            artifacts/vortex64-linux-x86_64.tar.gz

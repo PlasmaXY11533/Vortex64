@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Vortex64
+Comment=Hardware Diagnostics, Sensors & Benchmarking Suite
+Exec=vortex64
+Terminal=false
+Type=Application
+Categories=System;Monitor;Utility;
+Keywords=hardware;diagnostics;sensors;benchmark;cpuid;smart;

@@ -1,6 +1,11 @@
 #include "vortex64/smbios_acpi.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -119,6 +124,8 @@ uint32_t signature_to_dw(const char* sig4) {
 }
 
 } // namespace
+
+#ifdef _WIN32
 
 SmbiosInfo FirmwareDetector::detect_smbios() {
     SmbiosInfo out;
@@ -365,5 +372,182 @@ AcpiInfo FirmwareDetector::detect_acpi() {
 
     return out;
 }
+
+#else // Linux /sys/firmware/dmi & /sys/class/dmi/id + /sys/firmware/acpi/tables
+
+namespace {
+
+std::string read_dmi_id_file(const char* name) {
+    std::ifstream f(std::string("/sys/class/dmi/id/") + name);
+    std::string val;
+    if (std::getline(f, val)) {
+        while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
+    }
+    return val;
+}
+
+std::vector<uint8_t> read_binary_file(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return {};
+    auto sz = f.tellg();
+    if (sz <= 0 || sz > 16 * 1024 * 1024) return {};
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
+    return buf;
+}
+
+} // namespace
+
+SmbiosInfo FirmwareDetector::detect_smbios() {
+    SmbiosInfo out;
+    auto ep = read_binary_file("/sys/firmware/dmi/tables/smbios_entry_point");
+    auto dmi = read_binary_file("/sys/firmware/dmi/tables/DMI");
+    if (ep.size() >= 8) {
+        if (std::memcmp(ep.data(), "_SM_", 4) == 0 && ep.size() >= 8) {
+            out.major_version = ep[6];
+            out.minor_version = ep[7];
+        } else if (std::memcmp(ep.data(), "_SM3_", 5) == 0 && ep.size() >= 9) {
+            out.major_version = ep[7];
+            out.minor_version = ep[8];
+        }
+    }
+    out.table_length = static_cast<uint32_t>(dmi.size());
+
+    if (!dmi.empty()) {
+        size_t pos = 0;
+        size_t end = dmi.size();
+        while (pos + sizeof(SmbiosStructHeader) <= end) {
+            SmbiosStructHeader sh{};
+            std::memcpy(&sh, dmi.data() + pos, sizeof(sh));
+            if (sh.length < sizeof(SmbiosStructHeader) || pos + sh.length > end) break;
+            const uint8_t* struct_bytes = dmi.data() + pos;
+            const uint8_t* str_table = struct_bytes + sh.length;
+            size_t max_str_bytes = end - (pos + sh.length);
+            size_t str_len = 0;
+            if (max_str_bytes >= 2 && str_table[0] == 0 && str_table[1] == 0) {
+                str_len = 2;
+            } else {
+                while (str_len + 1 < max_str_bytes) {
+                    if (str_table[str_len] == 0 && str_table[str_len + 1] == 0) { str_len += 2; break; }
+                    ++str_len;
+                }
+                if (str_len + 1 >= max_str_bytes) str_len = max_str_bytes;
+            }
+
+            switch (sh.type) {
+                case 0:
+                    out.bios.vendor = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x04));
+                    out.bios.version = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x05));
+                    out.bios.release_date = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x08));
+                    break;
+                case 1:
+                    out.system.manufacturer = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x04));
+                    out.system.product_name = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x05));
+                    out.system.version = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x06));
+                    out.system.serial_number = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x07));
+                    if (sh.length >= 0x18) out.system.uuid = format_smbios_uuid(struct_bytes + 0x08);
+                    break;
+                case 2:
+                    out.baseboard.manufacturer = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x04));
+                    out.baseboard.product = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x05));
+                    out.baseboard.version = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x06));
+                    out.baseboard.serial_number = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x07));
+                    break;
+                case 16: {
+                    uint32_t max_kb = read_le<uint32_t>(struct_bytes, sh.length, 0x07);
+                    out.max_memory_capacity_mb = (max_kb != 0x80000000U)
+                        ? (max_kb / 1024ULL) : (read_le<uint64_t>(struct_bytes, sh.length, 0x0F) / (1024ULL * 1024ULL));
+                    out.memory_slots = read_le<uint16_t>(struct_bytes, sh.length, 0x0D);
+                    break;
+                }
+                case 17: {
+                    SmbiosMemoryDevice mem;
+                    uint16_t size16 = read_le<uint16_t>(struct_bytes, sh.length, 0x0C);
+                    mem.size_mb = (size16 == 0x7FFFU && sh.length >= 0x20)
+                        ? read_le<uint32_t>(struct_bytes, sh.length, 0x1C)
+                        : ((size16 == 0 || size16 == 0xFFFFU) ? 0ULL : ((size16 & 0x8000U) ? ((size16 & 0x7FFFU) / 1024U) : size16));
+                    mem.device_locator = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x10));
+                    mem.bank_locator = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x11));
+                    mem.memory_type = smbios_memory_type_name(read_le<uint8_t>(struct_bytes, sh.length, 0x12));
+                    mem.speed_mts = read_le<uint16_t>(struct_bytes, sh.length, 0x15);
+                    mem.manufacturer = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x17));
+                    mem.part_number = get_smbios_string(str_table, str_len, read_le<uint8_t>(struct_bytes, sh.length, 0x1A));
+                    if (sh.length >= 0x22) mem.configured_speed_mts = read_le<uint16_t>(struct_bytes, sh.length, 0x20);
+                    out.memory_devices.push_back(std::move(mem));
+                    break;
+                }
+                case 127: return out;
+                default: break;
+            }
+            pos += sh.length + str_len;
+        }
+        return out;
+    }
+
+    // Non-root fallback via world-readable /sys/class/dmi/id/*
+    out.bios.vendor = read_dmi_id_file("bios_vendor");
+    out.bios.version = read_dmi_id_file("bios_version");
+    out.bios.release_date = read_dmi_id_file("bios_date");
+    out.system.manufacturer = read_dmi_id_file("sys_vendor");
+    out.system.product_name = read_dmi_id_file("product_name");
+    out.system.version = read_dmi_id_file("product_version");
+    out.baseboard.manufacturer = read_dmi_id_file("board_vendor");
+    out.baseboard.product = read_dmi_id_file("board_name");
+    out.baseboard.version = read_dmi_id_file("board_version");
+    return out;
+}
+
+AcpiInfo FirmwareDetector::detect_acpi() {
+    AcpiInfo out;
+    std::error_code ec;
+    std::filesystem::path acpi_dir("/sys/firmware/acpi/tables");
+    if (!std::filesystem::exists(acpi_dir, ec)) return out;
+
+    for (const auto& entry : std::filesystem::directory_iterator(acpi_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        auto tbuf = read_binary_file(entry.path());
+        if (tbuf.size() < sizeof(AcpiSdtHeader)) continue;
+        AcpiSdtHeader sdt{};
+        std::memcpy(&sdt, tbuf.data(), sizeof(sdt));
+
+        AcpiTableSummary sum;
+        sum.signature = trim_str(std::string(sdt.signature, 4));
+        sum.length = sdt.length;
+        sum.revision = sdt.revision;
+        sum.oem_id = trim_str(std::string(sdt.oem_id, 6));
+        sum.oem_table_id = trim_str(std::string(sdt.oem_table_id, 8));
+        sum.oem_revision = sdt.oem_revision;
+        out.tables.push_back(sum);
+
+        if (sum.signature == "MCFG" && tbuf.size() >= 44) {
+            size_t offset = 44;
+            while (offset + sizeof(McfgAllocation) <= tbuf.size()) {
+                McfgAllocation alloc{};
+                std::memcpy(&alloc, tbuf.data() + offset, sizeof(alloc));
+                out.ecam_segments.push_back({alloc.base_address, alloc.pci_segment, alloc.start_bus, alloc.end_bus});
+                offset += sizeof(McfgAllocation);
+            }
+        } else if (sum.signature == "FACP" && tbuf.size() >= 80) {
+            out.fadt_pm_profile = tbuf[45];
+            out.fadt_pm_timer_port = read_le<uint32_t>(tbuf.data(), tbuf.size(), 76);
+        } else if (sum.signature == "APIC" && tbuf.size() >= 44) {
+            size_t offset = 44;
+            while (offset + 2 <= tbuf.size()) {
+                uint8_t et = tbuf[offset], el = tbuf[offset + 1];
+                if (el < 2 || offset + el > tbuf.size()) break;
+                if ((et == 0 && el >= 8 && (tbuf[offset + 4] & 1U)) || (et == 9 && el >= 16 && (tbuf[offset + 8] & 1U))) {
+                    out.madt_local_apics++;
+                } else if (et == 1) {
+                    out.madt_io_apics++;
+                }
+                offset += el;
+            }
+        }
+    }
+    return out;
+}
+
+#endif
 
 } // namespace vortex64

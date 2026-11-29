@@ -1,7 +1,7 @@
 #ifndef VORTEX64_IOCTL_H
 #define VORTEX64_IOCTL_H
 
-#ifdef _KERNEL_MODE
+#if defined(_KERNEL_MODE)
 #include <ntddk.h>
 #ifndef CTL_CODE
 #define CTL_CODE(DeviceType, Function, Method, Access) \
@@ -11,10 +11,24 @@ typedef unsigned char      v64_u8;
 typedef unsigned short     v64_u16;
 typedef unsigned long      v64_u32;
 typedef unsigned long long v64_u64;
-#else
+#elif defined(_WIN32)
 #include <windows.h>
 #include <winioctl.h>
 #include <stdint.h>
+typedef uint8_t  v64_u8;
+typedef uint16_t v64_u16;
+typedef uint32_t v64_u32;
+typedef uint64_t v64_u64;
+#else
+#include <stdint.h>
+#ifndef CTL_CODE
+#define METHOD_BUFFERED   0U
+#define FILE_ANY_ACCESS   0U
+#define FILE_READ_ACCESS  1U
+#define FILE_WRITE_ACCESS 2U
+#define CTL_CODE(DeviceType, Function, Method, Access) \
+    (((uint32_t)(DeviceType) << 16) | ((uint32_t)(Access) << 14) | ((uint32_t)(Function) << 2) | (uint32_t)(Method))
+#endif
 typedef uint8_t  v64_u8;
 typedef uint16_t v64_u16;
 typedef uint32_t v64_u32;

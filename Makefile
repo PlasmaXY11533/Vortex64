@@ -67,7 +67,8 @@ CORE_SRCS := \
 	core/src/settings.cpp \
 	core/src/software_audit.cpp \
 	core/src/security_battery.cpp \
-	core/src/report_engine.cpp
+	core/src/report_engine.cpp \
+	core/src/auto_updater.cpp
 CORE_OBJS := $(patsubst core/src/%.cpp,$(BUILD_DIR)/core/%.o,$(CORE_SRCS))
 CORE_LIB  := $(BUILD_DIR)/libvortex64_core.a
 

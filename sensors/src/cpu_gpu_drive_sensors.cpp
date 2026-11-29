@@ -2,12 +2,18 @@
 #include "vortex64/driver_interface.hpp"
 #include "vortex64/storage_smart.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
 #include <setupapi.h>
 #include <batclass.h>
 #include <poclass.h>
 #include <initguid.h>
+#else
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +21,8 @@
 #include <cstdlib>
 
 namespace vortex64 {
+
+#ifdef _WIN32
 
 namespace {
 
@@ -609,5 +617,165 @@ std::vector<SensorSample> CpuGpuDriveSensorProbe::poll(
     poll_drive_temperatures(out);
     return out;
 }
+
+#else // Linux / Arch hwmon + thermal_zone + /proc/stat + powercap RAPL + power_supply
+
+namespace {
+
+std::string read_str_line(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    std::string s;
+    if (std::getline(f, s)) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    }
+    return s;
+}
+
+bool read_i64_file(const std::filesystem::path& p, int64_t& out) {
+    std::ifstream f(p);
+    return static_cast<bool>(f >> out);
+}
+
+} // namespace
+
+void CpuGpuDriveSensorProbe::poll_os_baseline(std::vector<SensorSample>& out) {
+    std::ifstream sf("/proc/stat");
+    std::string tag;
+    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iow = 0, irq = 0, sirq = 0, steal = 0;
+    if ((sf >> tag >> user >> nice >> sys >> idle >> iow >> irq >> sirq >> steal) && tag == "cpu") {
+        uint64_t idle_all = idle + iow;
+        uint64_t non_idle = user + nice + sys + irq + sirq + steal;
+        uint64_t total = idle_all + non_idle;
+        if (has_prev_sys_times_ && total > prev_kernel_) {
+            uint64_t d_total = total - prev_kernel_;
+            uint64_t d_idle = idle_all - prev_idle_;
+            double util = (d_total >= d_idle) ? (100.0 * static_cast<double>(d_total - d_idle) / static_cast<double>(d_total)) : 0.0;
+            out.push_back({"os_cpu_load", "CPU Utilization", "Linux /proc/stat",
+                           SensorCategory::Utilization, "%", std::clamp(util, 0.0, 100.0)});
+        }
+        prev_idle_ = idle_all;
+        prev_kernel_ = total;
+        has_prev_sys_times_ = true;
+    }
+
+    std::ifstream mf("/proc/meminfo");
+    std::string line;
+    uint64_t mem_total = 0, mem_avail = 0;
+    while (std::getline(mf, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) mem_total = std::strtoull(line.c_str() + 9, nullptr, 10);
+        else if (line.rfind("MemAvailable:", 0) == 0) mem_avail = std::strtoull(line.c_str() + 13, nullptr, 10);
+    }
+    if (mem_total > 0) {
+        double pct = 100.0 * static_cast<double>(mem_total - mem_avail) / static_cast<double>(mem_total);
+        out.push_back({"os_ram_load", "Memory Utilization", "Linux Memory",
+                       SensorCategory::Utilization, "%", std::clamp(pct, 0.0, 100.0)});
+    }
+}
+
+void CpuGpuDriveSensorProbe::poll_battery_and_thermal_zones(std::vector<SensorSample>& out) {
+    std::error_code ec;
+    std::filesystem::path ps("/sys/class/power_supply");
+    if (std::filesystem::exists(ps, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(ps, ec)) {
+            if (read_str_line(entry.path() / "type") != "Battery") continue;
+            int64_t v_uv = 0, p_uw = 0, cap = 0;
+            if (read_i64_file(entry.path() / "voltage_now", v_uv) && v_uv > 0) {
+                out.push_back({"bat_voltage", "Battery", "Linux PowerSupply",
+                               SensorCategory::Voltage, "V", static_cast<double>(v_uv) / 1e6});
+            }
+            if (read_i64_file(entry.path() / "power_now", p_uw)) {
+                out.push_back({"bat_power", "Battery Charge Rate", "Linux PowerSupply",
+                               SensorCategory::Power, "W", static_cast<double>(std::abs(p_uw)) / 1e6});
+            }
+            if (read_i64_file(entry.path() / "capacity", cap)) {
+                out.push_back({"bat_charge", "Battery Charge Level", "Linux PowerSupply",
+                               SensorCategory::Utilization, "%", static_cast<double>(cap)});
+            }
+        }
+    }
+
+    // Linux hwmon unified sensors (coretemp, k10temp, zenpower, nct6775, amdgpu, nvme, acpitz)
+    std::filesystem::path hw("/sys/class/hwmon");
+    if (std::filesystem::exists(hw, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(hw, ec)) {
+            std::string chip = read_str_line(entry.path() / "name");
+            if (chip.empty()) chip = entry.path().filename().string();
+
+            for (const auto& f : std::filesystem::directory_iterator(entry.path(), ec)) {
+                std::string fname = f.path().filename().string();
+                if (fname.rfind("temp", 0) == 0 && fname.find("_input") != std::string::npos) {
+                    int64_t val = 0;
+                    if (!read_i64_file(f.path(), val) || val <= -50000 || val > 200000) continue;
+                    std::string prefix = fname.substr(0, fname.find("_input"));
+                    std::string lbl = read_str_line(entry.path() / (prefix + "_label"));
+                    if (lbl.empty()) lbl = chip + " " + prefix;
+                    std::string id = "hwmon_" + entry.path().filename().string() + "_" + prefix;
+                    if (chip == "coretemp" || chip == "k10temp" || chip == "zenpower") {
+                        if (lbl.find("Package") != std::string::npos || lbl == "Tctl" || lbl == "Tdie") {
+                            id = "cpu_pkg_temp";
+                        }
+                    }
+                    out.push_back({id, lbl, "hwmon (" + chip + ")",
+                                   SensorCategory::Temperature, "C", static_cast<double>(val) / 1000.0});
+                } else if (fname.rfind("fan", 0) == 0 && fname.find("_input") != std::string::npos) {
+                    int64_t rpm = 0;
+                    if (!read_i64_file(f.path(), rpm) || rpm < 0 || rpm > 25000) continue;
+                    std::string prefix = fname.substr(0, fname.find("_input"));
+                    std::string lbl = read_str_line(entry.path() / (prefix + "_label"));
+                    if (lbl.empty()) lbl = chip + " " + prefix;
+                    out.push_back({"hwmon_" + entry.path().filename().string() + "_" + prefix,
+                                   lbl, "hwmon (" + chip + ")",
+                                   SensorCategory::FanSpeed, "RPM", static_cast<double>(rpm)});
+                } else if (fname.rfind("in", 0) == 0 && fname.find("_input") != std::string::npos) {
+                    int64_t mv = 0;
+                    if (!read_i64_file(f.path(), mv) || mv < 0) continue;
+                    std::string prefix = fname.substr(0, fname.find("_input"));
+                    std::string lbl = read_str_line(entry.path() / (prefix + "_label"));
+                    if (lbl.empty()) lbl = chip + " " + prefix;
+                    out.push_back({"hwmon_" + entry.path().filename().string() + "_" + prefix,
+                                   lbl, "hwmon (" + chip + ")",
+                                   SensorCategory::Voltage, "V", static_cast<double>(mv) / 1000.0});
+                } else if ((fname.rfind("power", 0) == 0 && fname.find("_average") != std::string::npos) ||
+                           (fname.rfind("power", 0) == 0 && fname.find("_input") != std::string::npos)) {
+                    int64_t uw = 0;
+                    if (!read_i64_file(f.path(), uw) || uw < 0) continue;
+                    std::string prefix = fname.substr(0, fname.find('_'));
+                    std::string lbl = read_str_line(entry.path() / (prefix + "_label"));
+                    if (lbl.empty()) lbl = chip + " " + prefix;
+                    out.push_back({"hwmon_" + entry.path().filename().string() + "_" + prefix,
+                                   lbl, "hwmon (" + chip + ")",
+                                   SensorCategory::Power, "W", static_cast<double>(uw) / 1e6});
+                }
+            }
+        }
+    }
+}
+
+void CpuGpuDriveSensorProbe::poll_cpu_msr_sensors(const CpuTopologyAndInfo&, DriverInterface&, std::vector<SensorSample>&) {}
+void CpuGpuDriveSensorProbe::poll_gpu_sensors(std::vector<SensorSample>&) {}
+void CpuGpuDriveSensorProbe::poll_drive_temperatures(std::vector<SensorSample>&) {}
+
+std::vector<SensorSample> CpuGpuDriveSensorProbe::poll(
+    const CpuTopologyAndInfo& cpu,
+    DriverInterface* driver
+) {
+    (void)driver;
+    std::vector<SensorSample> out;
+    poll_os_baseline(out);
+    poll_battery_and_thermal_zones(out);
+
+    double avg_mhz = 0.0;
+    size_t cnt = 0;
+    for (const auto& lc : cpu.logical_cpus) {
+        if (lc.current_mhz > 100.0) { avg_mhz += lc.current_mhz; ++cnt; }
+    }
+    if (cnt > 0) {
+        out.push_back({"cpu_avg_clock", "CPU Average Clock", "Linux cpufreq",
+                       SensorCategory::Clock, "MHz", avg_mhz / static_cast<double>(cnt)});
+    }
+    return out;
+}
+
+#endif // _WIN32
 
 } // namespace vortex64

@@ -1,10 +1,15 @@
 #include "vortex64/storage_smart.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
 #include <ntddstor.h>
 #include <ntdddisk.h>
 #include <nvme.h>
+#else
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +31,7 @@ std::string trim_ascii_copy(const char* s) {
     return out;
 }
 
+#ifdef _WIN32
 std::string bus_type_name(STORAGE_BUS_TYPE bt) {
     switch (bt) {
         case BusTypeScsi: return "SCSI";
@@ -204,6 +210,7 @@ bool query_ata_smart(HANDLE h, uint32_t drive_idx, std::vector<SmartAttribute>& 
     }
     return !out_attrs.empty();
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -241,6 +248,7 @@ std::string StorageSmartDetector::ata_attribute_name(uint8_t id) {
 std::vector<StorageDriveInfo> StorageSmartDetector::detect() {
     std::vector<StorageDriveInfo> drives;
 
+#ifdef _WIN32
     for (uint32_t idx = 0; idx < 16; ++idx) {
         wchar_t path_w[64]{};
         std::swprintf(path_w, 64, L"\\\\.\\PhysicalDrive%u", idx);
@@ -331,6 +339,59 @@ std::vector<StorageDriveInfo> StorageSmartDetector::detect() {
         CloseHandle(h);
         drives.push_back(std::move(drv));
     }
+#else
+    auto read_sys_str = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream f(p);
+        std::string line;
+        if (std::getline(f, line)) return trim_ascii_copy(line.c_str());
+        return {};
+    };
+    auto read_sys_u64 = [](const std::filesystem::path& p) -> uint64_t {
+        std::ifstream f(p);
+        uint64_t v = 0;
+        if (f >> v) return v;
+        return 0;
+    };
+
+    std::error_code ec;
+    std::filesystem::path blk("/sys/block");
+    if (std::filesystem::exists(blk, ec)) {
+        uint32_t idx = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(blk, ec)) {
+            std::string name = entry.path().filename().string();
+            if (name.rfind("nvme", 0) != 0 && name.rfind("sd", 0) != 0 && name.rfind("vd", 0) != 0) continue;
+
+            StorageDriveInfo drv;
+            drv.drive_index = idx++;
+            drv.device_path = "/dev/" + name;
+            std::filesystem::path dev = entry.path() / "device";
+            drv.model = read_sys_str(dev / "model");
+            if (drv.model.empty()) drv.model = name;
+            drv.firmware_revision = read_sys_str(dev / "firmware_rev");
+            if (drv.firmware_revision.empty()) drv.firmware_revision = read_sys_str(dev / "rev");
+            drv.serial_number = read_sys_str(dev / "serial");
+            drv.bus_type = (name.rfind("nvme", 0) == 0) ? "NVMe" : (name.rfind("vd", 0) == 0 ? "VirtIO" : "SATA/SCSI");
+            uint64_t sectors = read_sys_u64(entry.path() / "size");
+            drv.capacity_bytes = sectors * 512ULL;
+            uint64_t rot = read_sys_u64(entry.path() / "queue/rotational");
+            drv.is_ssd = (rot == 0) || (drv.bus_type == "NVMe");
+            drv.trim_enabled = read_sys_u64(entry.path() / "queue/discard_granularity") > 0;
+
+            std::filesystem::path hwmon_dir = dev / "hwmon";
+            if (std::filesystem::exists(hwmon_dir, ec)) {
+                for (const auto& hm : std::filesystem::directory_iterator(hwmon_dir, ec)) {
+                    uint64_t mc = read_sys_u64(hm.path() / "temp1_input");
+                    if (mc > 0 && mc < 200000) {
+                        drv.temperature_c = static_cast<int32_t>(mc / 1000);
+                        drv.has_temperature = true;
+                        break;
+                    }
+                }
+            }
+            drives.push_back(std::move(drv));
+        }
+    }
+#endif
 
     return drives;
 }

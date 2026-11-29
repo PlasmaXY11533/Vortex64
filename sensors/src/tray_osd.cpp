@@ -1,12 +1,18 @@
 #include "vortex64/tray_osd.hpp"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
 
 namespace vortex64 {
+
+#ifdef _WIN32
 
 namespace {
 
@@ -257,5 +263,25 @@ void OsdOverlayWindow::destroy() {
     }
     visible_ = false;
 }
+
+#else // Linux / POSIX desktop notification fallback
+
+TrayIconManager::~TrayIconManager() { detach(); }
+bool TrayIconManager::attach(v64_wnd_t main_hwnd) { owner_hwnd_ = main_hwnd; attached_ = true; return true; }
+void TrayIconManager::detach() { attached_ = false; owner_hwnd_ = nullptr; }
+void TrayIconManager::update_tooltip(const std::vector<SensorReading>&) {}
+void TrayIconManager::show_balloon(const std::string& title, const std::string& message) {
+    std::string cmd = "notify-send '" + title + "' '" + message + "' 2>/dev/null &";
+    int rc = std::system(cmd.c_str());
+    (void)rc;
+}
+void TrayIconManager::show_context_menu(v64_wnd_t, bool) {}
+
+OsdOverlayWindow::~OsdOverlayWindow() { destroy(); }
+bool OsdOverlayWindow::set_enabled(bool enable, v64_inst_t) { visible_ = enable; return true; }
+void OsdOverlayWindow::update(const std::vector<SensorReading>&, const OsdConfig&) {}
+void OsdOverlayWindow::destroy() { visible_ = false; hwnd_ = nullptr; }
+
+#endif // _WIN32
 
 } // namespace vortex64

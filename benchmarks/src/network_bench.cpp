@@ -1,5 +1,6 @@
 #include "vortex64/network_bench.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -7,12 +8,23 @@
 #include <ipexport.h>
 #include <icmpapi.h>
 #include <winhttp.h>
+#else
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -22,6 +34,7 @@ namespace vortex64 {
 
 namespace {
 
+#ifdef _WIN32
 std::string wide_to_utf8(const wchar_t* ws) {
     if (!ws || !*ws) return {};
     int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
@@ -38,30 +51,36 @@ void ensure_wsa() {
         WSAStartup(MAKEWORD(2, 2), &wsa);
     });
 }
+#endif
 
 bool resolve_ipv4(const std::string& host, uint32_t& out_addr_net, double* out_dns_ms = nullptr) {
+#ifdef _WIN32
     ensure_wsa();
-
     IN_ADDR direct{};
-    if (InetPtonA(AF_INET, host.c_str(), &direct) == 1) {
+    if (inet_pton(AF_INET, host.c_str(), &direct) == 1) {
         out_addr_net = direct.S_un.S_addr;
         if (out_dns_ms) *out_dns_ms = 0.0;
         return true;
     }
+#else
+    struct in_addr direct{};
+    if (inet_pton(AF_INET, host.c_str(), &direct) == 1) {
+        out_addr_net = direct.s_addr;
+        if (out_dns_ms) *out_dns_ms = 0.0;
+        return true;
+    }
+#endif
 
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
-
-    ADDRINFOA hints{};
+    auto t0 = std::chrono::steady_clock::now();
+    struct addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    ADDRINFOA* res = nullptr;
+    struct addrinfo* res = nullptr;
     int rc = getaddrinfo(host.c_str(), nullptr, &hints, &res);
+    auto t1 = std::chrono::steady_clock::now();
 
-    QueryPerformanceCounter(&t1);
-    if (out_dns_ms && freq.QuadPart > 0) {
-        *out_dns_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    if (out_dns_ms) {
+        *out_dns_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
     if (rc != 0 || !res) {
         if (res) freeaddrinfo(res);
@@ -69,11 +88,16 @@ bool resolve_ipv4(const std::string& host, uint32_t& out_addr_net, double* out_d
     }
 
     const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+#ifdef _WIN32
     out_addr_net = sin->sin_addr.S_un.S_addr;
+#else
+    out_addr_net = sin->sin_addr.s_addr;
+#endif
     freeaddrinfo(res);
     return true;
 }
 
+#ifdef _WIN32
 double qpc_ms(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq) {
     return (freq.QuadPart > 0)
         ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart))
@@ -97,8 +121,11 @@ public:
 private:
     HINTERNET h_ = nullptr;
 };
+#endif
 
 void fetch_trace_info(std::string& out_ip, std::string& out_server) {
+    std::string body;
+#ifdef _WIN32
     WinHttpHandle session(WinHttpOpen(L"Vortex64-NetBench/1.0",
                                       WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME,
@@ -119,7 +146,6 @@ void fetch_trace_info(std::string& out_ip, std::string& out_server) {
         return;
     }
 
-    std::string body;
     DWORD avail = 0;
     while (WinHttpQueryDataAvailable(req.get(), &avail) && avail > 0) {
         std::string chunk(avail, '\0');
@@ -132,10 +158,22 @@ void fetch_trace_info(std::string& out_ip, std::string& out_server) {
             break;
         }
     }
+#else
+    FILE* fp = popen("curl -sS --max-time 4 https://speed.cloudflare.com/cdn-cgi/trace 2>/dev/null", "r");
+    if (fp) {
+        char buf[512]{};
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            body += buf;
+            if (body.size() > 8192) break;
+        }
+        pclose(fp);
+    }
+#endif
 
     std::istringstream iss(body);
     std::string line, ip, loc, colo;
     while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.rfind("ip=", 0) == 0) ip = line.substr(3);
         else if (line.rfind("loc=", 0) == 0) loc = line.substr(4);
         else if (line.rfind("colo=", 0) == 0) colo = line.substr(5);
@@ -147,8 +185,8 @@ void fetch_trace_info(std::string& out_ip, std::string& out_server) {
 }
 
 bool run_https_download(
-    const wchar_t* host,
-    const std::wstring& path_base,
+    const char* host_utf8,
+    const char* path_base_utf8,
     uint64_t total_target_bytes,
     int num_streams,
     std::atomic<bool>& cancel_flag,
@@ -166,10 +204,23 @@ bool run_https_download(
     std::mutex ttfb_mtx;
     double min_ttfb = 0.0;
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
     auto start_tp = std::chrono::steady_clock::now();
     constexpr double kMaxDownloadSecs = 10.0;
+
+#ifdef _WIN32
+    auto to_wide = [](const char* s) -> std::wstring {
+        if (!s || !*s) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        if (n <= 1) return {};
+        std::wstring ws(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, ws.data(), n);
+        return ws;
+    };
+    std::wstring host = to_wide(host_utf8);
+    std::wstring path_base = to_wide(path_base_utf8);
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
 
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(num_streams));
@@ -183,7 +234,7 @@ bool run_https_download(
             if (!session) return;
             WinHttpSetTimeouts(session.get(), 5000, 6000, 8000, 12000);
 
-            WinHttpHandle conn(WinHttpConnect(session.get(), host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+            WinHttpHandle conn(WinHttpConnect(session.get(), host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
             if (!conn) return;
 
             std::wstring query = path_base + std::to_wstring(per_stream_bytes);
@@ -230,13 +281,37 @@ bool run_https_download(
             }
         });
     }
+#else
+    (void)kMaxDownloadSecs;
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(num_streams));
+    for (int s = 0; s < num_streams; ++s) {
+        threads.emplace_back([&]() {
+            if (cancel_flag.load(std::memory_order_relaxed)) return;
+            std::string cmd = "curl -sS --max-time 10 -o /dev/null -w \"%{size_download} %{time_starttransfer}\" \"https://"
+                + std::string(host_utf8) + std::string(path_base_utf8) + std::to_string(per_stream_bytes) + "\" 2>/dev/null";
+            FILE* fp = popen(cmd.c_str(), "r");
+            if (!fp) return;
+            double sz_dl = 0.0, ttfb_s = 0.0;
+            if (std::fscanf(fp, "%lf %lf", &sz_dl, &ttfb_s) >= 1 && sz_dl > 0.0) {
+                total_rx.fetch_add(static_cast<uint64_t>(sz_dl), std::memory_order_relaxed);
+                any_ok.store(true, std::memory_order_relaxed);
+                if (ttfb_s > 0.0) {
+                    std::lock_guard<std::mutex> lk(ttfb_mtx);
+                    double ms = ttfb_s * 1000.0;
+                    if (min_ttfb == 0.0 || ms < min_ttfb) min_ttfb = ms;
+                }
+            }
+            pclose(fp);
+        });
+    }
+#endif
 
     for (auto& th : threads) th.join();
     double total_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
 
     out_bytes = total_rx.load();
     out_ttfb_ms = min_ttfb;
-    // Subtract handshake/TTFB floor so short bursts accurately estimate line rate
     double transfer_secs = std::max(0.05, total_secs - (min_ttfb / 1000.0) * 0.5);
     if (out_bytes > 0) {
         out_mbps = (static_cast<double>(out_bytes) * 8.0) / (transfer_secs * 1'000'000.0);
@@ -245,8 +320,8 @@ bool run_https_download(
 }
 
 bool run_https_upload(
-    const wchar_t* host,
-    const wchar_t* path,
+    const char* host_utf8,
+    const char* path_utf8,
     uint64_t total_target_bytes,
     int num_streams,
     std::atomic<bool>& cancel_flag,
@@ -263,6 +338,18 @@ bool run_https_upload(
     auto start_tp = std::chrono::steady_clock::now();
     constexpr double kMaxUploadSecs = 10.0;
 
+#ifdef _WIN32
+    auto to_wide = [](const char* s) -> std::wstring {
+        if (!s || !*s) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        if (n <= 1) return {};
+        std::wstring ws(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, ws.data(), n);
+        return ws;
+    };
+    std::wstring host = to_wide(host_utf8);
+    std::wstring path = to_wide(path_utf8);
+
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(num_streams));
 
@@ -276,10 +363,10 @@ bool run_https_upload(
             if (!session) return;
             WinHttpSetTimeouts(session.get(), 5000, 6000, 12000, 12000);
 
-            WinHttpHandle conn(WinHttpConnect(session.get(), host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+            WinHttpHandle conn(WinHttpConnect(session.get(), host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
             if (!conn) return;
 
-            WinHttpHandle req(WinHttpOpenRequest(conn.get(), L"POST", path,
+            WinHttpHandle req(WinHttpOpenRequest(conn.get(), L"POST", path.c_str(),
                                                  nullptr, WINHTTP_NO_REFERER,
                                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
             if (!req) return;
@@ -317,6 +404,29 @@ bool run_https_upload(
             }
         });
     }
+#else
+    (void)kMaxUploadSecs;
+    uint64_t blocks = std::max<uint64_t>(1, per_stream_bytes / 65536ULL);
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(num_streams));
+    for (int s = 0; s < num_streams; ++s) {
+        threads.emplace_back([&]() {
+            if (cancel_flag.load(std::memory_order_relaxed)) return;
+            std::string cmd = "dd if=/dev/zero bs=65536 count=" + std::to_string(blocks)
+                + " 2>/dev/null | curl -sS --max-time 10 -X POST --data-binary @- "
+                  "-H \"Content-Type: application/octet-stream\" -o /dev/null -w \"%{size_upload}\" \"https://"
+                + std::string(host_utf8) + std::string(path_utf8) + "\" 2>/dev/null";
+            FILE* fp = popen(cmd.c_str(), "r");
+            if (!fp) return;
+            double sz_ul = 0.0;
+            if (std::fscanf(fp, "%lf", &sz_ul) == 1 && sz_ul > 0.0) {
+                total_tx.fetch_add(static_cast<uint64_t>(sz_ul), std::memory_order_relaxed);
+                any_ok.store(true, std::memory_order_relaxed);
+            }
+            pclose(fp);
+        });
+    }
+#endif
 
     for (auto& th : threads) th.join();
     double total_secs = std::max(0.05, std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count());
@@ -334,6 +444,7 @@ void NetworkBenchmark::detect_gateway_and_adapter(std::string& out_adapter, std:
     out_adapter.clear();
     out_gateway.clear();
 
+#ifdef _WIN32
     ULONG sz = 32768;
     std::vector<uint8_t> buf(sz);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
@@ -362,6 +473,27 @@ void NetworkBenchmark::detect_gateway_and_adapter(std::string& out_adapter, std:
             }
         }
     }
+#else
+    std::ifstream rt("/proc/net/route");
+    std::string line;
+    std::getline(rt, line); // header
+    while (std::getline(rt, line)) {
+        std::istringstream iss(line);
+        std::string iface, dest_hex, gw_hex;
+        if (!(iss >> iface >> dest_hex >> gw_hex)) continue;
+        if (dest_hex == "00000000" && gw_hex != "00000000") {
+            uint32_t gw_raw = static_cast<uint32_t>(std::stoul(gw_hex, nullptr, 16));
+            struct in_addr in{};
+            in.s_addr = gw_raw;
+            char gw_str[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &in, gw_str, sizeof(gw_str))) {
+                out_adapter = iface;
+                out_gateway = gw_str;
+                return;
+            }
+        }
+    }
+#endif
 }
 
 bool NetworkBenchmark::ping_once(
@@ -370,6 +502,7 @@ bool NetworkBenchmark::ping_once(
     double& out_rtt_ms
 ) {
     out_rtt_ms = 0.0;
+#ifdef _WIN32
     uint32_t dest_addr = 0;
     if (!resolve_ipv4(host_or_ip, dest_addr)) {
         return false;
@@ -413,6 +546,33 @@ bool NetworkBenchmark::ping_once(
     double precise_ms = qpc_ms(t0, t1, freq);
     out_rtt_ms = (precise_ms > 0.05) ? precise_ms : static_cast<double>(reply->RoundTripTime);
     return true;
+#else
+    // Sanitize host_or_ip against shell metacharacters
+    for (char c : host_or_ip) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != ':') {
+            return false;
+        }
+    }
+    uint32_t w_sec = std::max(1U, (timeout_ms + 999U) / 1000U);
+    std::string cmd = "ping -c 1 -W " + std::to_string(w_sec) + " " + host_or_ip + " 2>/dev/null";
+    auto t0 = std::chrono::steady_clock::now();
+    FILE* fp = popen(cmd.c_str(), "r");
+    if (!fp) return false;
+    std::string out;
+    char buf[256]{};
+    while (std::fgets(buf, sizeof(buf), fp)) out += buf;
+    int rc = pclose(fp);
+    auto t1 = std::chrono::steady_clock::now();
+    if (rc != 0) return false;
+
+    auto pos = out.find("time=");
+    if (pos != std::string::npos) {
+        out_rtt_ms = std::atof(out.c_str() + pos + 5);
+    } else {
+        out_rtt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return true;
+#endif
 }
 
 NetworkSpeedResult NetworkBenchmark::run_speed_test(
@@ -474,7 +634,7 @@ NetworkSpeedResult NetworkBenchmark::run_speed_test(
             sum_rtt += rtt;
             ++recv_cnt;
         }
-        Sleep(80);
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
 
     if (recv_cnt > 0) {
@@ -497,8 +657,8 @@ NetworkSpeedResult NetworkBenchmark::run_speed_test(
     if (progress_cb) progress_cb(0.42f, "Testing Download Speed (4 streams)...");
     uint64_t dl_bytes = static_cast<uint64_t>(std::max(1U, download_mb)) * 1024ULL * 1024ULL;
     bool dl_ok = run_https_download(
-        L"speed.cloudflare.com",
-        L"/__down?bytes=",
+        "speed.cloudflare.com",
+        "/__down?bytes=",
         dl_bytes,
         4,
         cancel_flag,
@@ -511,8 +671,8 @@ NetworkSpeedResult NetworkBenchmark::run_speed_test(
         // Fallback single-file CDN endpoint
         res.server_info = "proof.ovh.net (Fallback)";
         dl_ok = run_https_download(
-            L"proof.ovh.net",
-            L"/files/10Mb.dat?x=",
+            "proof.ovh.net",
+            "/files/10Mb.dat?x=",
             10ULL * 1024ULL * 1024ULL,
             1,
             cancel_flag,
@@ -528,8 +688,8 @@ NetworkSpeedResult NetworkBenchmark::run_speed_test(
     if (progress_cb) progress_cb(0.74f, "Testing Upload Speed (4 streams)...");
     uint64_t ul_bytes = static_cast<uint64_t>(std::max(1U, upload_mb)) * 1024ULL * 1024ULL;
     bool ul_ok = run_https_upload(
-        L"speed.cloudflare.com",
-        L"/__up",
+        "speed.cloudflare.com",
+        "/__up",
         ul_bytes,
         4,
         cancel_flag,
@@ -602,11 +762,16 @@ void NetworkStabilityMonitor::start(const std::string& target, uint32_t interval
                     has_prev_rtt_ = false;
                     rtt_history_.push_back(0.0f);
 
-                    SYSTEMTIME st{};
-                    GetLocalTime(&st);
+                    std::time_t now_t = std::time(nullptr);
+                    std::tm local_tm{};
+#ifdef _WIN32
+                    localtime_s(&local_tm, &now_t);
+#else
+                    localtime_r(&now_t, &local_tm);
+#endif
                     char ev[128]{};
-                    std::snprintf(ev, sizeof(ev), "[%02u:%02u:%02u] Packet timeout -> %s",
-                                  st.wHour, st.wMinute, st.wSecond, host.c_str());
+                    std::snprintf(ev, sizeof(ev), "[%02d:%02d:%02d] Packet timeout -> %s",
+                                  local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec, host.c_str());
                     events_.push_back(ev);
                     if (events_.size() > 32) events_.pop_front();
                 }
@@ -621,8 +786,8 @@ void NetworkStabilityMonitor::start(const std::string& target, uint32_t interval
                 std::chrono::steady_clock::now() - t_start).count();
             int64_t rem = static_cast<int64_t>(step_ms) - elapsed_ms;
             while (rem > 0 && running_.load(std::memory_order_relaxed)) {
-                DWORD chunk = static_cast<DWORD>(std::min<int64_t>(rem, 50));
-                Sleep(chunk);
+                int64_t chunk = std::min<int64_t>(rem, 50);
+                std::this_thread::sleep_for(std::chrono::milliseconds(chunk));
                 rem -= chunk;
             }
         }

@@ -1,11 +1,18 @@
 #include "vortex64/gpgpu_bench.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#define V64_CL_CALL __stdcall
+#else
+#include <dlfcn.h>
+#define V64_CL_CALL
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -38,26 +45,26 @@ constexpr cl_uint CL_DEVICE_EXTENSIONS_V = 0x1030;
 constexpr cl_mem_flags CL_MEM_READ_WRITE_V = (1ULL << 0);
 constexpr cl_bool CL_TRUE_V = 1;
 
-using FnClGetPlatformIDs = cl_int(__stdcall*)(cl_uint, cl_platform_id*, cl_uint*);
-using FnClGetDeviceIDs = cl_int(__stdcall*)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*);
-using FnClGetDeviceInfo = cl_int(__stdcall*)(cl_device_id, cl_uint, size_t, void*, size_t*);
-using FnClCreateContext = cl_context(__stdcall*)(const intptr_t*, cl_uint, const cl_device_id*, void*, void*, cl_int*);
-using FnClReleaseContext = cl_int(__stdcall*)(cl_context);
-using FnClCreateCommandQueue = cl_command_queue(__stdcall*)(cl_context, cl_device_id, cl_ulong, cl_int*);
-using FnClReleaseCommandQueue = cl_int(__stdcall*)(cl_command_queue);
-using FnClCreateBuffer = cl_mem(__stdcall*)(cl_context, cl_mem_flags, size_t, void*, cl_int*);
-using FnClReleaseMemObject = cl_int(__stdcall*)(cl_mem);
-using FnClEnqueueWriteBuffer = cl_int(__stdcall*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, const void*, cl_uint, const cl_event*, cl_event*);
-using FnClEnqueueReadBuffer = cl_int(__stdcall*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*);
-using FnClEnqueueCopyBuffer = cl_int(__stdcall*)(cl_command_queue, cl_mem, cl_mem, size_t, size_t, size_t, cl_uint, const cl_event*, cl_event*);
-using FnClFinish = cl_int(__stdcall*)(cl_command_queue);
-using FnClCreateProgramWithSource = cl_program(__stdcall*)(cl_context, cl_uint, const char**, const size_t*, cl_int*);
-using FnClBuildProgram = cl_int(__stdcall*)(cl_program, cl_uint, const cl_device_id*, const char*, void*, void*);
-using FnClReleaseProgram = cl_int(__stdcall*)(cl_program);
-using FnClCreateKernel = cl_kernel(__stdcall*)(cl_program, const char*, cl_int*);
-using FnClReleaseKernel = cl_int(__stdcall*)(cl_kernel);
-using FnClSetKernelArg = cl_int(__stdcall*)(cl_kernel, cl_uint, size_t, const void*);
-using FnClEnqueueNDRangeKernel = cl_int(__stdcall*)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*);
+using FnClGetPlatformIDs = cl_int(V64_CL_CALL*)(cl_uint, cl_platform_id*, cl_uint*);
+using FnClGetDeviceIDs = cl_int(V64_CL_CALL*)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*);
+using FnClGetDeviceInfo = cl_int(V64_CL_CALL*)(cl_device_id, cl_uint, size_t, void*, size_t*);
+using FnClCreateContext = cl_context(V64_CL_CALL*)(const intptr_t*, cl_uint, const cl_device_id*, void*, void*, cl_int*);
+using FnClReleaseContext = cl_int(V64_CL_CALL*)(cl_context);
+using FnClCreateCommandQueue = cl_command_queue(V64_CL_CALL*)(cl_context, cl_device_id, cl_ulong, cl_int*);
+using FnClReleaseCommandQueue = cl_int(V64_CL_CALL*)(cl_command_queue);
+using FnClCreateBuffer = cl_mem(V64_CL_CALL*)(cl_context, cl_mem_flags, size_t, void*, cl_int*);
+using FnClReleaseMemObject = cl_int(V64_CL_CALL*)(cl_mem);
+using FnClEnqueueWriteBuffer = cl_int(V64_CL_CALL*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, const void*, cl_uint, const cl_event*, cl_event*);
+using FnClEnqueueReadBuffer = cl_int(V64_CL_CALL*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*);
+using FnClEnqueueCopyBuffer = cl_int(V64_CL_CALL*)(cl_command_queue, cl_mem, cl_mem, size_t, size_t, size_t, cl_uint, const cl_event*, cl_event*);
+using FnClFinish = cl_int(V64_CL_CALL*)(cl_command_queue);
+using FnClCreateProgramWithSource = cl_program(V64_CL_CALL*)(cl_context, cl_uint, const char**, const size_t*, cl_int*);
+using FnClBuildProgram = cl_int(V64_CL_CALL*)(cl_program, cl_uint, const cl_device_id*, const char*, void*, void*);
+using FnClReleaseProgram = cl_int(V64_CL_CALL*)(cl_program);
+using FnClCreateKernel = cl_kernel(V64_CL_CALL*)(cl_program, const char*, cl_int*);
+using FnClReleaseKernel = cl_int(V64_CL_CALL*)(cl_kernel);
+using FnClSetKernelArg = cl_int(V64_CL_CALL*)(cl_kernel, cl_uint, size_t, const void*);
+using FnClEnqueueNDRangeKernel = cl_int(V64_CL_CALL*)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*);
 
 const char* kOpenClSource = R"CL(
 __kernel void bench_fp32(__global float4* out, float4 a, float4 b, uint iters) {
@@ -100,52 +107,66 @@ __kernel void bench_fp64(__global double2* out, double2 a, double2 b, uint iters
 }
 )CL";
 
-double qpc_sec(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq) {
-    return std::max(1e-6, static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart));
+double elapsed_sec(std::chrono::steady_clock::time_point t0, std::chrono::steady_clock::time_point t1) {
+    return std::max(1e-6, std::chrono::duration<double>(t1 - t0).count());
 }
 
 bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceResult>& out) {
+#ifdef _WIN32
     HMODULE ocl = LoadLibraryW(L"OpenCL.dll");
+    auto load_sym = [&](const char* name) -> void* {
+        return reinterpret_cast<void*>(GetProcAddress(ocl, name));
+    };
+    auto close_ocl = [&]() {
+        if (ocl) FreeLibrary(ocl);
+    };
+#else
+    void* ocl = dlopen("libOpenCL.so.1", RTLD_LAZY);
+    if (!ocl) ocl = dlopen("libOpenCL.so", RTLD_LAZY);
+    auto load_sym = [&](const char* name) -> void* {
+        return dlsym(ocl, name);
+    };
+    auto close_ocl = [&]() {
+        if (ocl) dlclose(ocl);
+    };
+#endif
     if (!ocl) return false;
 
-    auto clGetPlatformIDs = reinterpret_cast<FnClGetPlatformIDs>(GetProcAddress(ocl, "clGetPlatformIDs"));
-    auto clGetDeviceIDs = reinterpret_cast<FnClGetDeviceIDs>(GetProcAddress(ocl, "clGetDeviceIDs"));
-    auto clGetDeviceInfo = reinterpret_cast<FnClGetDeviceInfo>(GetProcAddress(ocl, "clGetDeviceInfo"));
-    auto clCreateContext = reinterpret_cast<FnClCreateContext>(GetProcAddress(ocl, "clCreateContext"));
-    auto clReleaseContext = reinterpret_cast<FnClReleaseContext>(GetProcAddress(ocl, "clReleaseContext"));
-    auto clCreateCommandQueue = reinterpret_cast<FnClCreateCommandQueue>(GetProcAddress(ocl, "clCreateCommandQueue"));
-    auto clReleaseCommandQueue = reinterpret_cast<FnClReleaseCommandQueue>(GetProcAddress(ocl, "clReleaseCommandQueue"));
-    auto clCreateBuffer = reinterpret_cast<FnClCreateBuffer>(GetProcAddress(ocl, "clCreateBuffer"));
-    auto clReleaseMemObject = reinterpret_cast<FnClReleaseMemObject>(GetProcAddress(ocl, "clReleaseMemObject"));
-    auto clEnqueueWriteBuffer = reinterpret_cast<FnClEnqueueWriteBuffer>(GetProcAddress(ocl, "clEnqueueWriteBuffer"));
-    auto clEnqueueReadBuffer = reinterpret_cast<FnClEnqueueReadBuffer>(GetProcAddress(ocl, "clEnqueueReadBuffer"));
-    auto clEnqueueCopyBuffer = reinterpret_cast<FnClEnqueueCopyBuffer>(GetProcAddress(ocl, "clEnqueueCopyBuffer"));
-    auto clFinish = reinterpret_cast<FnClFinish>(GetProcAddress(ocl, "clFinish"));
-    auto clCreateProgramWithSource = reinterpret_cast<FnClCreateProgramWithSource>(GetProcAddress(ocl, "clCreateProgramWithSource"));
-    auto clBuildProgram = reinterpret_cast<FnClBuildProgram>(GetProcAddress(ocl, "clBuildProgram"));
-    auto clReleaseProgram = reinterpret_cast<FnClReleaseProgram>(GetProcAddress(ocl, "clReleaseProgram"));
-    auto clCreateKernel = reinterpret_cast<FnClCreateKernel>(GetProcAddress(ocl, "clCreateKernel"));
-    auto clReleaseKernel = reinterpret_cast<FnClReleaseKernel>(GetProcAddress(ocl, "clReleaseKernel"));
-    auto clSetKernelArg = reinterpret_cast<FnClSetKernelArg>(GetProcAddress(ocl, "clSetKernelArg"));
-    auto clEnqueueNDRangeKernel = reinterpret_cast<FnClEnqueueNDRangeKernel>(GetProcAddress(ocl, "clEnqueueNDRangeKernel"));
+    auto clGetPlatformIDs = reinterpret_cast<FnClGetPlatformIDs>(load_sym("clGetPlatformIDs"));
+    auto clGetDeviceIDs = reinterpret_cast<FnClGetDeviceIDs>(load_sym("clGetDeviceIDs"));
+    auto clGetDeviceInfo = reinterpret_cast<FnClGetDeviceInfo>(load_sym("clGetDeviceInfo"));
+    auto clCreateContext = reinterpret_cast<FnClCreateContext>(load_sym("clCreateContext"));
+    auto clReleaseContext = reinterpret_cast<FnClReleaseContext>(load_sym("clReleaseContext"));
+    auto clCreateCommandQueue = reinterpret_cast<FnClCreateCommandQueue>(load_sym("clCreateCommandQueue"));
+    auto clReleaseCommandQueue = reinterpret_cast<FnClReleaseCommandQueue>(load_sym("clReleaseCommandQueue"));
+    auto clCreateBuffer = reinterpret_cast<FnClCreateBuffer>(load_sym("clCreateBuffer"));
+    auto clReleaseMemObject = reinterpret_cast<FnClReleaseMemObject>(load_sym("clReleaseMemObject"));
+    auto clEnqueueWriteBuffer = reinterpret_cast<FnClEnqueueWriteBuffer>(load_sym("clEnqueueWriteBuffer"));
+    auto clEnqueueReadBuffer = reinterpret_cast<FnClEnqueueReadBuffer>(load_sym("clEnqueueReadBuffer"));
+    auto clEnqueueCopyBuffer = reinterpret_cast<FnClEnqueueCopyBuffer>(load_sym("clEnqueueCopyBuffer"));
+    auto clFinish = reinterpret_cast<FnClFinish>(load_sym("clFinish"));
+    auto clCreateProgramWithSource = reinterpret_cast<FnClCreateProgramWithSource>(load_sym("clCreateProgramWithSource"));
+    auto clBuildProgram = reinterpret_cast<FnClBuildProgram>(load_sym("clBuildProgram"));
+    auto clReleaseProgram = reinterpret_cast<FnClReleaseProgram>(load_sym("clReleaseProgram"));
+    auto clCreateKernel = reinterpret_cast<FnClCreateKernel>(load_sym("clCreateKernel"));
+    auto clReleaseKernel = reinterpret_cast<FnClReleaseKernel>(load_sym("clReleaseKernel"));
+    auto clSetKernelArg = reinterpret_cast<FnClSetKernelArg>(load_sym("clSetKernelArg"));
+    auto clEnqueueNDRangeKernel = reinterpret_cast<FnClEnqueueNDRangeKernel>(load_sym("clEnqueueNDRangeKernel"));
 
     if (!clGetPlatformIDs || !clGetDeviceIDs || !clGetDeviceInfo || !clCreateContext ||
         !clCreateCommandQueue || !clCreateBuffer || !clCreateProgramWithSource || !clBuildProgram) {
-        FreeLibrary(ocl);
+        close_ocl();
         return false;
     }
 
     cl_uint num_plat = 0;
     if (clGetPlatformIDs(0, nullptr, &num_plat) != CL_SUCCESS_V || num_plat == 0) {
-        FreeLibrary(ocl);
+        close_ocl();
         return false;
     }
 
     std::vector<cl_platform_id> plats(num_plat);
     clGetPlatformIDs(num_plat, plats.data(), nullptr);
-
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
 
     for (auto plat : plats) {
         cl_uint num_dev = 0;
@@ -193,36 +214,36 @@ bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceRes
             cl_mem buf_b = clCreateBuffer(ctx, CL_MEM_READ_WRITE_V, kMemBytes, nullptr, &err);
 
             if (buf_a && buf_b) {
-                LARGE_INTEGER t0{}, t1{};
+                std::chrono::steady_clock::time_point t0, t1;
                 // Host -> Device
                 clEnqueueWriteBuffer(q, buf_a, CL_TRUE_V, 0, kMemBytes, host_buf.data(), 0, nullptr, nullptr);
-                QueryPerformanceCounter(&t0);
+                t0 = std::chrono::steady_clock::now();
                 for (int r = 0; r < 4; ++r) {
                     clEnqueueWriteBuffer(q, buf_a, CL_TRUE_V, 0, kMemBytes, host_buf.data(), 0, nullptr, nullptr);
                 }
                 clFinish(q);
-                QueryPerformanceCounter(&t1);
-                res.host_to_dev_gb_s = (4.0 * kMemBytes / 1e9) / qpc_sec(t0, t1, freq);
+                t1 = std::chrono::steady_clock::now();
+                res.host_to_dev_gb_s = (4.0 * kMemBytes / 1e9) / elapsed_sec(t0, t1);
 
                 // Device -> Host
-                QueryPerformanceCounter(&t0);
+                t0 = std::chrono::steady_clock::now();
                 for (int r = 0; r < 4; ++r) {
                     clEnqueueReadBuffer(q, buf_a, CL_TRUE_V, 0, kMemBytes, host_buf.data(), 0, nullptr, nullptr);
                 }
                 clFinish(q);
-                QueryPerformanceCounter(&t1);
-                res.dev_to_host_gb_s = (4.0 * kMemBytes / 1e9) / qpc_sec(t0, t1, freq);
+                t1 = std::chrono::steady_clock::now();
+                res.dev_to_host_gb_s = (4.0 * kMemBytes / 1e9) / elapsed_sec(t0, t1);
 
                 // Device -> Device Copy
                 clEnqueueCopyBuffer(q, buf_a, buf_b, 0, 0, kMemBytes, 0, nullptr, nullptr);
                 clFinish(q);
-                QueryPerformanceCounter(&t0);
+                t0 = std::chrono::steady_clock::now();
                 for (int r = 0; r < 8; ++r) {
                     clEnqueueCopyBuffer(q, buf_a, buf_b, 0, 0, kMemBytes, 0, nullptr, nullptr);
                 }
                 clFinish(q);
-                QueryPerformanceCounter(&t1);
-                res.mem_copy_gb_s = (8.0 * kMemBytes / 1e9) / qpc_sec(t0, t1, freq);
+                t1 = std::chrono::steady_clock::now();
+                res.mem_copy_gb_s = (8.0 * kMemBytes / 1e9) / elapsed_sec(t0, t1);
 
                 // Compute Kernels
                 const char* src_ptr = kOpenClSource;
@@ -242,15 +263,15 @@ bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceRes
                         // Warmup + Timed
                         clEnqueueNDRangeKernel(q, k_fp32, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                         clFinish(q);
-                        QueryPerformanceCounter(&t0);
+                        t0 = std::chrono::steady_clock::now();
                         for (int r = 0; r < 4; ++r) {
                             clEnqueueNDRangeKernel(q, k_fp32, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                         }
                         clFinish(q);
-                        QueryPerformanceCounter(&t1);
+                        t1 = std::chrono::steady_clock::now();
                         // 4 FMAs * 2 ops * 4 lanes = 32 FLOPs per iter
                         double ops = 4.0 * static_cast<double>(kWorkItems) * static_cast<double>(kIters) * 32.0;
-                        res.fp32_gflops = (ops / 1e9) / qpc_sec(t0, t1, freq);
+                        res.fp32_gflops = (ops / 1e9) / elapsed_sec(t0, t1);
                         clReleaseKernel(k_fp32);
                     }
 
@@ -264,14 +285,14 @@ bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceRes
                         clSetKernelArg(k_int, 3, sizeof(kIters), &kIters);
                         clEnqueueNDRangeKernel(q, k_int, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                         clFinish(q);
-                        QueryPerformanceCounter(&t0);
+                        t0 = std::chrono::steady_clock::now();
                         for (int r = 0; r < 4; ++r) {
                             clEnqueueNDRangeKernel(q, k_int, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                         }
                         clFinish(q);
-                        QueryPerformanceCounter(&t1);
+                        t1 = std::chrono::steady_clock::now();
                         double ops = 4.0 * static_cast<double>(kWorkItems) * static_cast<double>(kIters) * 32.0;
-                        res.int32_giops = (ops / 1e9) / qpc_sec(t0, t1, freq);
+                        res.int32_giops = (ops / 1e9) / elapsed_sec(t0, t1);
                         clReleaseKernel(k_int);
                     }
                     clReleaseProgram(prog);
@@ -293,12 +314,12 @@ bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceRes
                             clSetKernelArg(k_fp64, 3, sizeof(kIters), &kIters);
                             clEnqueueNDRangeKernel(q, k_fp64, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                             clFinish(q);
-                            QueryPerformanceCounter(&t0);
+                            t0 = std::chrono::steady_clock::now();
                             clEnqueueNDRangeKernel(q, k_fp64, 1, nullptr, &kWorkItems, nullptr, 0, nullptr, nullptr);
                             clFinish(q);
-                            QueryPerformanceCounter(&t1);
+                            t1 = std::chrono::steady_clock::now();
                             double ops = static_cast<double>(kWorkItems) * static_cast<double>(kIters) * 8.0;
-                            res.fp64_gflops = (ops / 1e9) / qpc_sec(t0, t1, freq);
+                            res.fp64_gflops = (ops / 1e9) / elapsed_sec(t0, t1);
                             clReleaseKernel(k_fp64);
                         }
                         clReleaseProgram(p64);
@@ -314,9 +335,11 @@ bool try_opencl_bench(std::atomic<bool>& cancel_flag, std::vector<GpgpuDeviceRes
         }
     }
 
-    FreeLibrary(ocl);
+    close_ocl();
     return !out.empty();
 }
+
+#ifdef _WIN32
 
 const char* kD3d11ComputeHlsl = R"HLSL(
 RWStructuredBuffer<float4> OutBuf : register(u0);
@@ -392,9 +415,6 @@ void run_d3d11_compute_fallback(std::vector<GpgpuDeviceResult>& out) {
                     ctx->CSSetShader(cs, nullptr, 0);
                     ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 
-                    LARGE_INTEGER freq{}, t0{}, t1{};
-                    QueryPerformanceFrequency(&freq);
-
                     // Warmup + GPU sync via staging copy
                     ctx->Dispatch(kElements / 256, 1, 1);
                     ctx->Flush();
@@ -406,7 +426,7 @@ void run_d3d11_compute_fallback(std::vector<GpgpuDeviceResult>& out) {
                         }
                     }
 
-                    QueryPerformanceCounter(&t0);
+                    auto dt0 = std::chrono::steady_clock::now();
                     for (int r = 0; r < 4; ++r) {
                         ctx->Dispatch(kElements / 256, 1, 1);
                     }
@@ -419,10 +439,10 @@ void run_d3d11_compute_fallback(std::vector<GpgpuDeviceResult>& out) {
                     } else {
                         ctx->Flush();
                     }
-                    QueryPerformanceCounter(&t1);
+                    auto dt1 = std::chrono::steady_clock::now();
 
                     double ops = 4.0 * static_cast<double>(kElements) * 512.0 * 32.0;
-                    res.fp32_gflops = (ops / 1e9) / qpc_sec(t0, t1, freq);
+                    res.fp32_gflops = (ops / 1e9) / elapsed_sec(dt0, dt1);
                     uav->Release();
                 }
                 if (readback) readback->Release();
@@ -439,13 +459,16 @@ void run_d3d11_compute_fallback(std::vector<GpgpuDeviceResult>& out) {
         out.push_back(std::move(res));
     }
 }
+#endif
 
 } // namespace
 
 std::vector<GpgpuDeviceResult> GpgpuBenchmark::run(std::atomic<bool>& cancel_flag) {
     std::vector<GpgpuDeviceResult> results;
     if (!try_opencl_bench(cancel_flag, results)) {
+#ifdef _WIN32
         run_d3d11_compute_fallback(results);
+#endif
     }
     return results;
 }

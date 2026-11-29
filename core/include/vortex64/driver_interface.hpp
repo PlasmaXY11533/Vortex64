@@ -10,12 +10,24 @@
 
 namespace vortex64 {
 
+#ifdef _WIN32
+using v64_handle_t = HANDLE;
+using v64_dword_t = DWORD;
+#else
+using v64_handle_t = void*;
+using v64_dword_t = uint32_t;
+#endif
+
 class DriverInterface;
 
 class NamedMutexGuard final {
 public:
     NamedMutexGuard() = default;
+#ifdef _WIN32
     explicit NamedMutexGuard(HANDLE mutex_handle) noexcept : handle_(mutex_handle) {}
+#else
+    explicit NamedMutexGuard(bool locked) noexcept : locked_(locked) {}
+#endif
     ~NamedMutexGuard();
 
     NamedMutexGuard(const NamedMutexGuard&) = delete;
@@ -24,11 +36,19 @@ public:
     NamedMutexGuard(NamedMutexGuard&& other) noexcept;
     NamedMutexGuard& operator=(NamedMutexGuard&& other) noexcept;
 
+#ifdef _WIN32
     [[nodiscard]] bool is_locked() const noexcept { return handle_ != nullptr; }
+#else
+    [[nodiscard]] bool is_locked() const noexcept { return locked_; }
+#endif
     void unlock() noexcept;
 
 private:
+#ifdef _WIN32
     HANDLE handle_ = nullptr;
+#else
+    bool locked_ = false;
+#endif
 };
 
 class MappedPhysRegion final {
@@ -82,14 +102,18 @@ public:
     /// Closes device handle; if stop_and_delete is true, stops and removes the SCM service.
     void close(bool stop_and_delete = false);
 
+#ifdef _WIN32
     [[nodiscard]] bool is_open() const noexcept { return device_ != INVALID_HANDLE_VALUE; }
-    [[nodiscard]] DWORD last_error_code() const noexcept { return last_error_; }
+#else
+    [[nodiscard]] bool is_open() const noexcept { return linux_open_; }
+#endif
+    [[nodiscard]] v64_dword_t last_error_code() const noexcept { return last_error_; }
     [[nodiscard]] const std::string& last_error_message() const noexcept { return last_error_msg_; }
 
     /// Cross-tool named mutex synchronization for SMBus, ISA/Super I/O, and PCI config.
-    [[nodiscard]] NamedMutexGuard acquire_smbus_lock(DWORD timeout_ms = 2000);
-    [[nodiscard]] NamedMutexGuard acquire_isabus_lock(DWORD timeout_ms = 2000);
-    [[nodiscard]] NamedMutexGuard acquire_pci_lock(DWORD timeout_ms = 2000);
+    [[nodiscard]] NamedMutexGuard acquire_smbus_lock(v64_dword_t timeout_ms = 2000);
+    [[nodiscard]] NamedMutexGuard acquire_isabus_lock(v64_dword_t timeout_ms = 2000);
+    [[nodiscard]] NamedMutexGuard acquire_pci_lock(v64_dword_t timeout_ms = 2000);
 
     /// Driver version & capability query
     [[nodiscard]] std::optional<HWACCESS_VERSION_INFO> get_version();
@@ -170,6 +194,7 @@ public:
     bool unmap_phys_mem(void* user_address);
 
 private:
+#ifdef _WIN32
     bool open_device_handle();
     bool ensure_service_running(const std::filesystem::path& driver_path);
     bool stop_and_delete_service();
@@ -181,6 +206,12 @@ private:
     bool installed_service_ = false;
     bool started_service_ = false;
     DWORD last_error_ = 0;
+#else
+    bool linux_open_ = false;
+    int port_fd_ = -1;
+    int mem_fd_ = -1;
+    v64_dword_t last_error_ = 0;
+#endif
     std::string last_error_msg_;
 };
 

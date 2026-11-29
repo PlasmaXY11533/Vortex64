@@ -318,7 +318,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int nShowC
                 done = true;
             }
         }
-        if (done) break;
+        if (done || app.consume_exit_request()) break;
 
         if (!smoke_test && g_SwapChainOccluded && g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
             Sleep(10);

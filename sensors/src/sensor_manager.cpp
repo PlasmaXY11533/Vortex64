@@ -1,7 +1,12 @@
 #include "vortex64/sensor_manager.hpp"
 #include "vortex64/driver_interface.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#include <fstream>
+#endif
 
 #include <cstdio>
 
@@ -90,12 +95,20 @@ void SensorManager::reset_statistics() {
 }
 
 std::filesystem::path SensorManager::default_panel_path() {
+#ifdef _WIN32
     wchar_t module_path[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, module_path, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
         return std::filesystem::path(module_path).parent_path() / L"sensorpanel.ini";
     }
     return std::filesystem::current_path() / L"sensorpanel.ini";
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    std::filesystem::path base = xdg ? std::filesystem::path(xdg)
+                                     : (home ? std::filesystem::path(home) / ".config" : std::filesystem::current_path());
+    return base / "vortex64" / "sensorpanel.ini";
+#endif
 }
 
 void SensorManager::seed_default_panel_if_empty() {
@@ -113,6 +126,7 @@ void SensorManager::seed_default_panel_if_empty() {
 
 void SensorManager::load_panel_layout(const std::filesystem::path& path) {
     panel_widgets_.clear();
+#ifdef _WIN32
     std::wstring p = path.wstring();
     int count = static_cast<int>(GetPrivateProfileIntW(L"Panel", L"Count", 0, p.c_str()));
     for (int i = 0; i < count && i < 64; ++i) {
@@ -147,9 +161,13 @@ void SensorManager::load_panel_layout(const std::filesystem::path& path) {
             panel_widgets_.push_back(std::move(w));
         }
     }
+#else
+    (void)path;
+#endif
 }
 
 bool SensorManager::save_panel_layout(const std::filesystem::path& path) const {
+#ifdef _WIN32
     std::wstring p = path.wstring();
     wchar_t cnt_buf[32]{};
     std::swprintf(cnt_buf, 32, L"%zu", panel_widgets_.size());
@@ -185,6 +203,10 @@ bool SensorManager::save_panel_layout(const std::filesystem::path& path) const {
         write_i(L"Max", static_cast<int>(w.max_scale));
     }
     return true;
+#else
+    (void)path;
+    return true;
+#endif
 }
 
 } // namespace vortex64

@@ -1,13 +1,23 @@
 #include "vortex64/cpu_detect.hpp"
 #include "vortex64/driver_interface.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#include <x86intrin.h>
+#include <fstream>
+#include <set>
+#include <sstream>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <tuple>
 
 namespace vortex64 {
@@ -16,7 +26,16 @@ namespace {
 
 std::array<int, 4> run_cpuid(uint32_t leaf, uint32_t subleaf = 0) {
     std::array<int, 4> regs{};
+#ifdef _WIN32
     __cpuidex(regs.data(), static_cast<int>(leaf), static_cast<int>(subleaf));
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx);
+    regs[0] = static_cast<int>(eax);
+    regs[1] = static_cast<int>(ebx);
+    regs[2] = static_cast<int>(ecx);
+    regs[3] = static_cast<int>(edx);
+#endif
     return regs;
 }
 
@@ -158,6 +177,7 @@ void enumerate_caches_deterministic(
 }
 
 void enumerate_os_topology(CpuTopologyAndInfo& info) {
+#ifdef _WIN32
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) {
@@ -196,18 +216,51 @@ void enumerate_os_topology(CpuTopologyAndInfo& info) {
     }
     if (info.physical_packages == 0) info.physical_packages = 1;
     if (info.numa_nodes == 0) info.numa_nodes = 1;
+#else
+    std::ifstream ifs("/proc/cpuinfo");
+    std::string line;
+    std::set<int> pkg_ids;
+    std::set<std::pair<int, int>> core_ids;
+    int cur_proc = -1, cur_pkg = 0, cur_core = 0;
+    while (std::getline(ifs, line)) {
+        if (line.empty()) {
+            if (cur_proc >= 0) {
+                pkg_ids.insert(cur_pkg);
+                core_ids.insert({cur_pkg, cur_core});
+            }
+            cur_proc = -1;
+            continue;
+        }
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = trim_ascii(line.substr(0, colon));
+        std::string val = trim_ascii(line.substr(colon + 1));
+        if (key == "processor") cur_proc = std::atoi(val.c_str());
+        else if (key == "physical id") cur_pkg = std::atoi(val.c_str());
+        else if (key == "core id") cur_core = std::atoi(val.c_str());
+    }
+    if (cur_proc >= 0) {
+        pkg_ids.insert(cur_pkg);
+        core_ids.insert({cur_pkg, cur_core});
+    }
+    uint32_t hc = std::max(1U, std::thread::hardware_concurrency());
+    info.logical_processors = hc;
+    info.physical_packages = static_cast<uint32_t>(std::max<size_t>(1, pkg_ids.size()));
+    info.physical_cores = core_ids.empty() ? hc : static_cast<uint32_t>(core_ids.size());
+    info.numa_nodes = 1;
+#endif
 }
 
 } // namespace
 
 double CpuDetector::measure_tsc_mhz(uint32_t sample_ms) {
+#ifdef _WIN32
     LARGE_INTEGER qpf{};
     if (!QueryPerformanceFrequency(&qpf) || qpf.QuadPart <= 0) {
         return 0.0;
     }
 
     LARGE_INTEGER t0{}, t1{};
-    // Pin briefly to current thread via QueryPerformanceCounter + RDTSC
     _mm_lfence();
     QueryPerformanceCounter(&t0);
     uint64_t tsc0 = __rdtsc();
@@ -221,6 +274,14 @@ double CpuDetector::measure_tsc_mhz(uint32_t sample_ms) {
     _mm_lfence();
 
     double elapsed_sec = static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(qpf.QuadPart);
+#else
+    auto t0 = std::chrono::steady_clock::now();
+    uint64_t tsc0 = __rdtsc();
+    std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
+    auto t1 = std::chrono::steady_clock::now();
+    uint64_t tsc1 = __rdtsc();
+    double elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+#endif
     if (elapsed_sec <= 0.0 || tsc1 <= tsc0) {
         return 0.0;
     }
@@ -368,6 +429,7 @@ CpuTopologyAndInfo CpuDetector::detect() {
     }
 
     // Enumerate logical CPUs across active groups
+#ifdef _WIN32
     WORD groups = GetActiveProcessorGroupCount();
     uint32_t os_idx = 0;
     HANDLE cur_thread = GetCurrentThread();
@@ -403,6 +465,17 @@ CpuTopologyAndInfo CpuDetector::detect() {
     if (has_orig) {
         SetThreadGroupAffinity(cur_thread, &orig_affinity, nullptr);
     }
+#else
+    for (uint32_t i = 0; i < info.logical_processors; ++i) {
+        LogicalCpuInfo lcpu;
+        lcpu.group = 0;
+        lcpu.processor = static_cast<uint16_t>(i);
+        lcpu.os_index = i;
+        lcpu.apic_id = i;
+        lcpu.core_type = "Unified";
+        info.logical_cpus.push_back(std::move(lcpu));
+    }
+#endif
 
     info.measured_tsc_mhz = measure_tsc_mhz(15);
     sample_clocks(info, nullptr);
@@ -418,7 +491,6 @@ void CpuDetector::sample_clocks(CpuTopologyAndInfo& info, DriverInterface* drive
         : static_cast<double>(info.cpuid_base_mhz);
 
     if (driver != nullptr && driver->is_open() && base_mhz > 100.0) {
-        // Sample MPERF/APERF deltas across a brief 15ms window
         std::vector<uint64_t> a0(info.logical_cpus.size(), 0);
         std::vector<uint64_t> m0(info.logical_cpus.size(), 0);
         bool all_ok = true;
@@ -436,7 +508,7 @@ void CpuDetector::sample_clocks(CpuTopologyAndInfo& info, DriverInterface* drive
         }
 
         if (all_ok) {
-            Sleep(15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
             for (size_t i = 0; i < info.logical_cpus.size(); ++i) {
                 auto& lc = info.logical_cpus[i];
                 auto a1 = driver->read_msr(MSR_IA32_APERF, lc.group, lc.processor);
@@ -450,6 +522,22 @@ void CpuDetector::sample_clocks(CpuTopologyAndInfo& info, DriverInterface* drive
             return;
         }
     }
+
+#ifndef _WIN32
+    bool read_sysfs = false;
+    for (auto& lc : info.logical_cpus) {
+        char path[128]{};
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", lc.os_index);
+        std::ifstream f(path);
+        uint64_t khz = 0;
+        if (f >> khz && khz > 0) {
+            lc.current_mhz = static_cast<double>(khz) / 1000.0;
+            lc.from_aperf_mperf = false;
+            read_sysfs = true;
+        }
+    }
+    if (read_sysfs) return;
+#endif
 
     // Fallback: calibrated TSC MHz (without Ring-0 APERF/MPERF)
     double tsc_mhz = measure_tsc_mhz(10);

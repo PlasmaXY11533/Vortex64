@@ -1,6 +1,12 @@
 #include "vortex64/report_engine.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#include <shlobj.h>
+#else
+#include <cstdlib>
+#include <ctime>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +14,6 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
-#include <shlobj.h>
 #include <sstream>
 
 namespace vortex64 {
@@ -179,6 +184,7 @@ std::vector<ReportSectionDoc> build_sections(const ReportDataset& data, const Re
         s.kv_rows.push_back({lbl("BIOS", "BIOS Version"),
                              data.smbios.bios.vendor + " " + data.smbios.bios.version + " (" + data.smbios.bios.release_date + ")"});
 
+#ifdef _WIN32
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms)) {
@@ -187,6 +193,24 @@ std::vector<ReportSectionDoc> build_sections(const ReportDataset& data, const Re
             s.kv_rows.push_back({lbl("Оперативная память", "System Memory"),
                                  fmt_str("%.2f GB Total / %.2f GB Free (%lu%% used)", total_gb, avail_gb, ms.dwMemoryLoad)});
         }
+#else
+        {
+            std::ifstream mf("/proc/meminfo");
+            std::string line;
+            uint64_t total_kb = 0, avail_kb = 0;
+            while (std::getline(mf, line)) {
+                if (line.rfind("MemTotal:", 0) == 0) total_kb = std::strtoull(line.c_str() + 9, nullptr, 10);
+                else if (line.rfind("MemAvailable:", 0) == 0) avail_kb = std::strtoull(line.c_str() + 13, nullptr, 10);
+            }
+            if (total_kb > 0) {
+                double total_gb = static_cast<double>(total_kb) / (1024.0 * 1024.0);
+                double avail_gb = static_cast<double>(avail_kb) / (1024.0 * 1024.0);
+                int pct = static_cast<int>(((total_kb - avail_kb) * 100ULL) / total_kb);
+                s.kv_rows.push_back({lbl("Оперативная память", "System Memory"),
+                                     fmt_str("%.2f GB Total / %.2f GB Free (%d%% used)", total_gb, avail_gb, pct)});
+            }
+        }
+#endif
         for (const auto& g : data.gpu_display.gpus) {
             s.kv_rows.push_back({lbl("Видеоадаптер", "Video Adapter"),
                                  g.name + fmt_str(" (%llu MB VRAM)", static_cast<unsigned long long>(g.dedicated_vram_mb))});
@@ -531,7 +555,15 @@ std::vector<ReportSectionDoc> build_sections(const ReportDataset& data, const Re
         s.kv_rows.push_back({"Architecture", data.audit.os.architecture});
         s.kv_rows.push_back({"Computer / User", data.audit.os.computer_name + " / " + data.audit.os.user_name});
         s.kv_rows.push_back({"Install Date", data.audit.os.install_date});
+#ifdef _WIN32
         s.kv_rows.push_back({"Uptime", format_uptime(GetTickCount64() / 1000ULL)});
+#else
+        {
+            std::ifstream upf("/proc/uptime");
+            double up_s = 0.0;
+            if (upf >> up_s) s.kv_rows.push_back({"Uptime", format_uptime(static_cast<uint64_t>(up_s))});
+        }
+#endif
 
         if (!data.audit.batteries.empty()) {
             ReportTable t;
@@ -1013,14 +1045,24 @@ bool ReportEngine::parse_profile(const std::string& text, ReportProfile& out) no
 }
 
 std::string ReportEngine::current_timestamp_string() {
+#ifdef _WIN32
     SYSTEMTIME st{};
     GetLocalTime(&st);
     return fmt_str("%04u-%02u-%02u %02u:%02u:%02u",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+#else
+    std::time_t now = std::time(nullptr);
+    struct tm tmv{};
+    localtime_r(&now, &tmv);
+    return fmt_str("%04d-%02d-%02d %02d:%02d:%02d",
+                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+#endif
 }
 
 std::filesystem::path ReportEngine::default_output_path(ReportFormat fmt) {
     std::filesystem::path base;
+#ifdef _WIN32
     PWSTR docs = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs) {
         base = std::filesystem::path(docs) / "Vortex64";
@@ -1035,6 +1077,17 @@ std::filesystem::path ReportEngine::default_output_path(ReportFormat fmt) {
                                 st.wYear, st.wMonth, st.wDay,
                                 st.wHour, st.wMinute, st.wSecond,
                                 format_extension(fmt));
+#else
+    const char* home = std::getenv("HOME");
+    base = home ? (std::filesystem::path(home) / "Documents" / "Vortex64") : std::filesystem::current_path();
+    std::time_t now = std::time(nullptr);
+    struct tm tmv{};
+    localtime_r(&now, &tmv);
+    std::string fname = fmt_str("Vortex64_Report_%04d%02d%02d_%02d%02d%02d%s",
+                                tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                                tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                                format_extension(fmt));
+#endif
     return base / fname;
 }
 

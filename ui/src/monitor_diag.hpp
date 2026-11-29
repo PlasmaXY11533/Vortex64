@@ -1,6 +1,6 @@
 #pragma once
 
-#include <windows.h>
+#include "vortex64/tray_osd.hpp"
 
 namespace vortex64 {
 
@@ -21,7 +21,7 @@ enum class MonitorPattern : int {
 
 class MonitorDiagnosticsOverlay final {
 public:
-    void open(HWND host_hwnd, MonitorPattern initial = MonitorPattern::GeometryGrid);
+    void open(v64_wnd_t host_hwnd, MonitorPattern initial = MonitorPattern::GeometryGrid);
     void close();
     [[nodiscard]] bool is_open() const noexcept { return active_; }
 
@@ -36,10 +36,12 @@ private:
     MonitorPattern current_ = MonitorPattern::GeometryGrid;
     float ghost_x_ = 0.0f;
 
-    HWND host_hwnd_ = nullptr;
+    v64_wnd_t host_hwnd_ = nullptr;
     bool fullscreen_applied_ = false;
+#ifdef _WIN32
     LONG_PTR saved_style_ = 0;
     WINDOWPLACEMENT saved_placement_{};
+#endif
 };
 
 } // namespace vortex64

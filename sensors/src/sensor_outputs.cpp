@@ -1,12 +1,24 @@
 #include "vortex64/sensor_outputs.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <sstream>
@@ -31,7 +43,11 @@ std::string json_escape(const std::string& s) {
 std::string current_timestamp_str() {
     auto now = std::time(nullptr);
     std::tm tm_now{};
+#ifdef _WIN32
     localtime_s(&tm_now, &now);
+#else
+    localtime_r(&now, &tm_now);
+#endif
     char buf[32]{};
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_now);
     return buf;
@@ -64,6 +80,7 @@ SharedMemoryExporter::~SharedMemoryExporter() {
 
 bool SharedMemoryExporter::init() {
     shutdown();
+#ifdef _WIN32
     DWORD size = sizeof(Vortex64ShmHeader) + VORTEX64_SHM_MAX_ENTRIES * sizeof(Vortex64ShmEntry);
     HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, L"Local\\Vortex64_SharedMemory");
     if (h == nullptr) {
@@ -84,9 +101,29 @@ bool SharedMemoryExporter::init() {
     mapping_handle_ = h;
     view_ = view;
     return true;
+#else
+    size_t size = sizeof(Vortex64ShmHeader) + VORTEX64_SHM_MAX_ENTRIES * sizeof(Vortex64ShmEntry);
+    int fd = shm_open("/vortex64_shm", O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return false;
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        close(fd);
+        return false;
+    }
+    void* view = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (view == MAP_FAILED) return false;
+    std::memset(view, 0, size);
+    auto* hdr = static_cast<Vortex64ShmHeader*>(view);
+    hdr->magic = VORTEX64_SHM_MAGIC;
+    hdr->version = 1;
+    hdr->max_entries = VORTEX64_SHM_MAX_ENTRIES;
+    view_ = view;
+    return true;
+#endif
 }
 
 void SharedMemoryExporter::shutdown() {
+#ifdef _WIN32
     if (view_ != nullptr) {
         UnmapViewOfFile(view_);
         view_ = nullptr;
@@ -95,6 +132,13 @@ void SharedMemoryExporter::shutdown() {
         CloseHandle(static_cast<HANDLE>(mapping_handle_));
         mapping_handle_ = nullptr;
     }
+#else
+    if (view_ != nullptr) {
+        size_t size = sizeof(Vortex64ShmHeader) + VORTEX64_SHM_MAX_ENTRIES * sizeof(Vortex64ShmEntry);
+        munmap(view_, size);
+        view_ = nullptr;
+    }
+#endif
 }
 
 void SharedMemoryExporter::publish(const std::vector<SensorReading>& sensors, bool push_rtss_osd) {
@@ -103,7 +147,13 @@ void SharedMemoryExporter::publish(const std::vector<SensorReading>& sensors, bo
         auto* entries = reinterpret_cast<Vortex64ShmEntry*>(static_cast<uint8_t*>(view_) + sizeof(Vortex64ShmHeader));
 
         uint32_t count = static_cast<uint32_t>(std::min<size_t>(sensors.size(), VORTEX64_SHM_MAX_ENTRIES));
+#ifdef _WIN32
         hdr->timestamp_ms = GetTickCount64();
+#else
+        hdr->timestamp_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
         hdr->entry_count = count;
 
         for (uint32_t i = 0; i < count; ++i) {
@@ -128,6 +178,7 @@ void SharedMemoryExporter::publish(const std::vector<SensorReading>& sensors, bo
 }
 
 void SharedMemoryExporter::push_to_rtss(const std::vector<SensorReading>& sensors) {
+#ifdef _WIN32
     HANDLE rtss_map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"RTSSSharedMemoryV2");
     if (rtss_map == nullptr) {
         rtss_detected_ = false;
@@ -169,6 +220,10 @@ void SharedMemoryExporter::push_to_rtss(const std::vector<SensorReading>& sensor
 
     UnmapViewOfFile(hdr);
     CloseHandle(rtss_map);
+#else
+    (void)sensors;
+    rtss_detected_ = false;
+#endif
 }
 
 // =========================================================================
@@ -339,9 +394,11 @@ void AlertEngine::evaluate(
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - rule.last_fired).count();
         if (rule.last_fired.time_since_epoch().count() == 0 || elapsed >= rule.cooldown_sec) {
             rule.last_fired = now;
+#ifdef _WIN32
             if (rule.play_sound) {
                 MessageBeep(MB_ICONWARNING);
             }
+#endif
             if (rule.show_notification && notify_cb) {
                 char msg[192]{};
                 std::snprintf(msg, sizeof(msg), "%s = %.1f %s (Threshold %.1f %s)",
@@ -350,6 +407,7 @@ void AlertEngine::evaluate(
                 notify_cb("Vortex64 Sensor Alert", msg);
             }
             if (!rule.command_line.empty()) {
+#ifdef _WIN32
                 STARTUPINFOA si{};
                 si.cb = sizeof(si);
                 PROCESS_INFORMATION pi{};
@@ -359,6 +417,11 @@ void AlertEngine::evaluate(
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
                 }
+#else
+                std::string cmd = rule.command_line + " &";
+                int rc = std::system(cmd.c_str());
+                (void)rc;
+#endif
             }
         }
     }
@@ -375,6 +438,7 @@ RemoteSensorHttpServer::~RemoteSensorHttpServer() {
 bool RemoteSensorHttpServer::start(uint16_t port) {
     stop();
 
+#ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         last_error_ = "WSAStartup failed";
@@ -412,8 +476,34 @@ bool RemoteSensorHttpServer::start(uint16_t port) {
 
     u_long nonblock = 1;
     ioctlsocket(s, FIONBIO, &nonblock);
-
     listen_sock_ = static_cast<uintptr_t>(s);
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        last_error_ = "socket() failed";
+        return false;
+    }
+    int opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        last_error_ = "bind() failed (port in use?)";
+        close(s);
+        return false;
+    }
+    if (listen(s, 8) < 0) {
+        last_error_ = "listen() failed";
+        close(s);
+        return false;
+    }
+    int flags = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    listen_sock_ = static_cast<uintptr_t>(s);
+#endif
+
     port_ = port;
     running_.store(true);
     last_error_.clear();
@@ -424,12 +514,18 @@ bool RemoteSensorHttpServer::start(uint16_t port) {
 void RemoteSensorHttpServer::stop() {
     running_.store(false);
     if (listen_sock_ != ~uintptr_t(0)) {
+#ifdef _WIN32
         closesocket(static_cast<SOCKET>(listen_sock_));
+#else
+        close(static_cast<int>(listen_sock_));
+#endif
         listen_sock_ = ~uintptr_t(0);
     }
     if (worker_.joinable()) {
         worker_.join();
+#ifdef _WIN32
         WSACleanup();
+#endif
     }
 }
 
@@ -553,20 +649,30 @@ poll(); setInterval(poll, 1000);
 }
 
 void RemoteSensorHttpServer::server_loop() {
+#ifdef _WIN32
     SOCKET ls = static_cast<SOCKET>(listen_sock_);
+#else
+    int ls = static_cast<int>(listen_sock_);
+#endif
     while (running_.load()) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(ls, &rfds);
         timeval tv{0, 100'000};
+#ifdef _WIN32
         int ready = select(0, &rfds, nullptr, nullptr, &tv);
         if (ready <= 0) continue;
-
         SOCKET client = accept(ls, nullptr, nullptr);
         if (client == INVALID_SOCKET) continue;
+#else
+        int ready = select(ls + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+        int client = accept(ls, nullptr, nullptr);
+        if (client < 0) continue;
+#endif
 
         char req[1024]{};
-        int n = recv(client, req, sizeof(req) - 1, 0);
+        int n = static_cast<int>(recv(client, req, sizeof(req) - 1, 0));
         if (n > 0) {
             std::string body;
             std::string content_type = "text/html; charset=utf-8";
@@ -589,7 +695,11 @@ void RemoteSensorHttpServer::server_loop() {
             std::string resp = hdr.str() + body;
             send(client, resp.data(), static_cast<int>(resp.size()), 0);
         }
+#ifdef _WIN32
         closesocket(client);
+#else
+        close(client);
+#endif
     }
 }
 

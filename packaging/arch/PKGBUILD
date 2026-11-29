@@ -1,0 +1,40 @@
+# Maintainer: PlasmaXY11533 <https://github.com/PlasmaXY11533/Vortex64>
+pkgname=vortex64
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Cross-platform hardware diagnostics, live telemetry sensors, benchmarks, and reporting suite"
+arch=('x86_64')
+url="https://github.com/PlasmaXY11533/Vortex64"
+license=('MIT')
+depends=('sdl2' 'libglvnd' 'curl' 'libx11')
+makedepends=('cmake' 'gcc' 'ninja')
+optdepends=(
+    'opencl-icd-loader: GPGPU OpenCL compute benchmarks'
+    'zenity: native file save dialog for report export'
+    'libnotify: desktop alert notifications via notify-send'
+    'noto-fonts: crisp Cyrillic UI font rendering'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/PlasmaXY11533/Vortex64/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/Vortex64-${pkgver}"
+    cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DVORTEX64_BUILD_TESTS=ON
+    cmake --build build --parallel
+}
+
+check() {
+    cd "${srcdir}/Vortex64-${pkgver}"
+    ./build/bin/vortex64-tests
+    ./build/bin/vortex64-cli --version
+}
+
+package() {
+    cd "${srcdir}/Vortex64-${pkgver}"
+    DESTDIR="${pkgdir}" cmake --install build
+    install -Dm644 packaging/arch/vortex64.desktop \
+        "${pkgdir}/usr/share/applications/vortex64.desktop"
+}

@@ -1,7 +1,9 @@
 #include "vortex64/cpu_fpu_bench.hpp"
 #include "vortex64/cpu_detect.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <wmmintrin.h>
 
 #include <algorithm>
@@ -242,9 +244,11 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
     CpuBenchItemResult res{};
     res.kind = kind;
 
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
+    auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_sec = [&]() {
+        auto t1 = std::chrono::steady_clock::now();
+        return std::max(1e-4, std::chrono::duration<double>(t1 - t0).count());
+    };
 
     std::atomic<uint64_t> total_work{0};
     std::vector<std::thread> pool;
@@ -265,8 +269,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(threads) * 4500.0) / res.duration_sec;
             return res;
         }
@@ -288,8 +291,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) / (1024.0 * 1024.0)) / res.duration_sec;
             return res;
         }
@@ -315,8 +317,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) / (1024.0 * 1024.0)) / res.duration_sec;
             return res;
         }
@@ -337,8 +338,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) / (1024.0 * 1024.0)) / res.duration_sec;
             return res;
         }
@@ -353,8 +353,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             // ~6 FLOPs per iteration
             res.score = (static_cast<double>(total_work.load()) * 6.0 / 1e6) / res.duration_sec;
             return res;
@@ -370,8 +369,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) * 6.0 / 1e6) / res.duration_sec;
             return res;
         }
@@ -388,8 +386,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) / 1e6) / res.duration_sec;
             return res;
         }
@@ -404,8 +401,7 @@ CpuBenchItemResult CpuFpuBenchmark::run_single(CpuBenchKind kind, std::atomic<bo
                 });
             }
             for (auto& th : pool) th.join();
-            QueryPerformanceCounter(&t1);
-            res.duration_sec = std::max(1e-4, static_cast<double>(t1.QuadPart - t0.QuadPart) / freq.QuadPart);
+            res.duration_sec = elapsed_sec();
             res.score = (static_cast<double>(total_work.load()) / 1000.0) / res.duration_sec;
             return res;
         }

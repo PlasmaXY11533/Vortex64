@@ -12,13 +12,22 @@ target_include_directories(vortex64_benchmarks
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(vortex64_benchmarks
-    PUBLIC
-        vortex64_core
-        d3d11
-        dxgi
-        d3dcompiler
-        winhttp
-        iphlpapi
-        ws2_32
-)
+if(WIN32)
+    target_link_libraries(vortex64_benchmarks
+        PUBLIC
+            vortex64_core
+            d3d11
+            dxgi
+            d3dcompiler
+            winhttp
+            iphlpapi
+            ws2_32
+    )
+else()
+    target_link_libraries(vortex64_benchmarks
+        PUBLIC
+            vortex64_core
+            dl
+            pthread
+    )
+endif()

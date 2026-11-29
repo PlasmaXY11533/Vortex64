@@ -1,6 +1,7 @@
 #pragma once
 
 #include "monitor_diag.hpp"
+#include "vortex64/auto_updater.hpp"
 #include "vortex64/cpu_detect.hpp"
 #include "vortex64/cpu_fpu_bench.hpp"
 #include "vortex64/devices_network.hpp"
@@ -19,8 +20,11 @@
 #include "vortex64/stability_test.hpp"
 #include "vortex64/storage_smart.hpp"
 #include "vortex64/tray_osd.hpp"
+#include "vortex64/version.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -69,12 +73,15 @@ enum class NavPage {
 
 class Vortex64App final {
 public:
-    void initialize(HWND main_hwnd, HINSTANCE hinst, bool force_load_driver = false, bool smoke_test = false);
+    void initialize(v64_wnd_t main_hwnd, v64_inst_t hinst, bool force_load_driver = false, bool smoke_test = false);
     void shutdown();
     void render_frame();
 
+#ifdef _WIN32
     void handle_tray_message(LPARAM lparam);
+#endif
     void toggle_osd_from_tray();
+    [[nodiscard]] bool consume_exit_request() { return exit_requested_.exchange(false); }
 
     [[nodiscard]] const std::string& status_banner() const noexcept { return status_banner_; }
     [[nodiscard]] std::array<float, 4> clear_color() const noexcept;
@@ -136,10 +143,12 @@ private:
     void draw_kpi_card(const char* id, const char* title, const std::string& value,
                        const std::string& subtitle, float width, float height,
                        float progress_01 = -1.0f, uint32_t accent_abgr = 0);
+    void start_update_check();
+    void start_update_install();
     [[nodiscard]] ReportDataset build_report_dataset();
 
-    HWND main_hwnd_ = nullptr;
-    HINSTANCE hinst_ = nullptr;
+    v64_wnd_t main_hwnd_ = nullptr;
+    v64_inst_t hinst_ = nullptr;
 
     DriverInterface driver_;
     bool is_elevated_ = false;
@@ -256,6 +265,18 @@ private:
     std::string report_status_msg_;
     std::string report_last_path_;
     bool report_last_ok_ = false;
+
+    // GitHub Auto-Updater state
+    std::atomic<bool> update_checking_{false};
+    std::atomic<bool> update_downloading_{false};
+    std::atomic<bool> update_cancel_{false};
+    std::atomic<bool> exit_requested_{false};
+    std::thread update_thread_;
+    std::mutex update_mutex_;
+    float update_progress_ = 0.0f;
+    std::string update_stage_;
+    UpdateCheckResult update_result_;
+    std::string update_install_msg_;
 };
 
 } // namespace vortex64
