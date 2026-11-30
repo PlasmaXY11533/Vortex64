@@ -1,8 +1,18 @@
 #include "vortex64/driver_interface.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <utility>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace vortex64 {
 
@@ -810,13 +820,7 @@ bool DriverInterface::unmap_phys_mem(void* user_address) {
 
 #else // Linux / Arch native sysfs + /dev/cpu/*/msr + /dev/port + /dev/mem implementation
 
-#include <cerrno>
-#include <cstdio>
-#include <cstdlib>
-#include <fcntl.h>
-#include <mutex>
-#include <sys/mman.h>
-#include <unistd.h>
+
 
 namespace {
 std::mutex g_linux_smbus_mtx;

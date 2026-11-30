@@ -206,7 +206,10 @@ std::vector<UsbDeviceInfo> detect_usb_devices() {
                             &node_info, sizeof(node_info), &bytes, nullptr)) {
             ULONG num_ports = node_info.u.HubInformation.HubDescriptor.bNumberOfPorts;
             for (ULONG p = 1; p <= num_ports; ++p) {
+#pragma warning(push)
+#pragma warning(disable : 4815)
                 USB_NODE_CONNECTION_INFORMATION_EX conn;
+#pragma warning(pop)
                 ZeroMemory(&conn, sizeof(conn));
                 conn.ConnectionIndex = p;
                 if (DeviceIoControl(hub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
