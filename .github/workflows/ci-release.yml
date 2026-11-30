@@ -48,7 +48,7 @@ jobs:
     steps:
       - name: Install Build Dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel cmake ninja gcc sdl2 libglvnd curl libx11 git xvfb-run
+          pacman -Syu --noconfirm --needed base-devel cmake ninja gcc sdl2 libglvnd curl libx11 git xorg-server-xvfb
 
       - uses: actions/checkout@v4
 
