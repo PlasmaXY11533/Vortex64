@@ -511,10 +511,89 @@ void Vortex64App::try_connect_driver(bool install_if_needed) {
         }
     } else {
         if (install_if_needed && (driver_.last_error_code() == 577 || driver_.last_error_code() == 1275)) {
+#ifdef _WIN32
+            bool launched_now = false;
+            std::string fail_reason;
+            HANDLE sess_ev = CreateEventW(nullptr, TRUE, FALSE, L"Local\\Vortex64_DevDriverSetupRan");
+            bool already_ran_in_session = (sess_ev != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+            if (already_ran_in_session) {
+                fail_reason = "already_ran";
+            } else {
+                std::filesystem::path script_path;
+                wchar_t exe_buf[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+                    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+                    const std::filesystem::path candidates[] = {
+                        exe_dir / L"scripts" / L"setup_dev_driver.ps1",
+                        exe_dir.parent_path() / L"scripts" / L"setup_dev_driver.ps1",
+                        exe_dir.parent_path().parent_path() / L"scripts" / L"setup_dev_driver.ps1",
+                        std::filesystem::current_path() / L"scripts" / L"setup_dev_driver.ps1"
+                    };
+                    for (const auto& c : candidates) {
+                        std::error_code ec;
+                        if (std::filesystem::exists(c, ec)) {
+                            script_path = c;
+                            break;
+                        }
+                    }
+                }
+                if (script_path.empty()) {
+                    fail_reason = "script_not_found";
+                } else {
+                    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -File \"" +
+                        script_path.wstring() + L"\" -EnableTestSigning";
+                    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    SHELLEXECUTEINFOW sei{};
+                    sei.cbSize = sizeof(sei);
+                    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                    sei.hwnd = main_hwnd_;
+                    sei.lpVerb = L"runas";
+                    sei.lpFile = L"powershell.exe";
+                    sei.lpParameters = params.c_str();
+                    sei.nShow = SW_SHOWNORMAL;
+                    if (ShellExecuteExW(&sei)) {
+                        launched_now = true;
+                        if (sei.hProcess) {
+                            WaitForSingleObject(sei.hProcess, 60000);
+                            CloseHandle(sei.hProcess);
+                        }
+                        if (driver_.open_or_install() && driver_.is_open()) {
+                            conn = true;
+                            if (auto v = driver_.get_version()) {
+                                ver = *v;
+                                has_v = true;
+                                char buf[128]{};
+                                std::snprintf(buf, sizeof(buf), "Ring-0 Driver v%u.%u.%u", v->major, v->minor, v->patch);
+                                banner = buf;
+                            }
+                        }
+                    } else {
+                        fail_reason = "ShellExecuteExW err=" + std::to_string(GetLastError());
+                    }
+                    if (SUCCEEDED(hr_com)) {
+                        CoUninitialize();
+                    }
+                }
+            }
+            if (!conn) {
+                if (launched_now) {
+                    banner = tr(
+                        "Скрипт setup_dev_driver.ps1 выполнен. Перезагрузите ПК, если testsigning был выключен.",
+                        "setup_dev_driver.ps1 finished. Reboot PC if testsigning was off."
+                    );
+                } else {
+                    banner = std::string(tr(
+                        "Драйвер не подписан или testsigning выкл. (",
+                        "Driver unsigned or testsigning off ("
+                    )) + fail_reason + ")";
+                }
+            }
+#else
             banner = tr(
                 "Драйвер не подписан или testsigning выкл. (запустите scripts\\setup_dev_driver.ps1 -EnableTestSigning)",
                 "Driver unsigned or testsigning off (run scripts\\setup_dev_driver.ps1 -EnableTestSigning)"
             );
+#endif
         } else {
             banner = install_if_needed
                 ? driver_.last_error_message()
