@@ -512,88 +512,15 @@ void Vortex64App::try_connect_driver(bool install_if_needed) {
     } else {
         if (install_if_needed && (driver_.last_error_code() == 577 || driver_.last_error_code() == 1275)) {
 #ifdef _WIN32
-            bool launched_now = false;
-            std::string fail_reason;
-            HANDLE sess_ev = CreateEventW(nullptr, TRUE, FALSE, L"Local\\Vortex64_DevDriverSetupRan");
-            bool already_ran_in_session = (sess_ev != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
-            if (already_ran_in_session) {
-                fail_reason = "already_ran";
-            } else {
-                std::filesystem::path script_path;
-                wchar_t exe_buf[MAX_PATH]{};
-                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
-                    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
-                    const std::filesystem::path candidates[] = {
-                        exe_dir / L"scripts" / L"setup_dev_driver.ps1",
-                        exe_dir.parent_path() / L"scripts" / L"setup_dev_driver.ps1",
-                        exe_dir.parent_path().parent_path() / L"scripts" / L"setup_dev_driver.ps1",
-                        std::filesystem::current_path() / L"scripts" / L"setup_dev_driver.ps1"
-                    };
-                    for (const auto& c : candidates) {
-                        std::error_code ec;
-                        if (std::filesystem::exists(c, ec)) {
-                            script_path = c;
-                            break;
-                        }
-                    }
-                }
-                if (script_path.empty()) {
-                    fail_reason = "script_not_found";
-                } else {
-                    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -File \"" +
-                        script_path.wstring() + L"\" -EnableTestSigning";
-                    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                    SHELLEXECUTEINFOW sei{};
-                    sei.cbSize = sizeof(sei);
-                    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-                    sei.hwnd = main_hwnd_;
-                    sei.lpVerb = L"runas";
-                    sei.lpFile = L"powershell.exe";
-                    sei.lpParameters = params.c_str();
-                    sei.nShow = SW_SHOWNORMAL;
-                    if (ShellExecuteExW(&sei)) {
-                        launched_now = true;
-                        if (sei.hProcess) {
-                            WaitForSingleObject(sei.hProcess, 60000);
-                            CloseHandle(sei.hProcess);
-                        }
-                        if (driver_.open_or_install() && driver_.is_open()) {
-                            conn = true;
-                            if (auto v = driver_.get_version()) {
-                                ver = *v;
-                                has_v = true;
-                                char buf[128]{};
-                                std::snprintf(buf, sizeof(buf), "Ring-0 Driver v%u.%u.%u", v->major, v->minor, v->patch);
-                                banner = buf;
-                            }
-                        }
-                    } else {
-                        fail_reason = "ShellExecuteExW err=" + std::to_string(GetLastError());
-                    }
-                    if (SUCCEEDED(hr_com)) {
-                        CoUninitialize();
-                    }
-                }
+            if (!driver_setup_prompt_shown_) {
+                show_driver_setup_prompt_ = true;
+                driver_setup_prompt_shown_ = true;
             }
-            if (!conn) {
-                if (launched_now) {
-                    banner = tr(
-                        "Скрипт setup_dev_driver.ps1 выполнен. Перезагрузите ПК, если testsigning был выключен.",
-                        "setup_dev_driver.ps1 finished. Reboot PC if testsigning was off."
-                    );
-                } else {
-                    banner = std::string(tr(
-                        "Драйвер не подписан или testsigning выкл. (",
-                        "Driver unsigned or testsigning off ("
-                    )) + fail_reason + ")";
-                }
-            }
-#else
+#endif
             banner = tr(
                 "Драйвер не подписан или testsigning выкл. (запустите scripts\\setup_dev_driver.ps1 -EnableTestSigning)",
                 "Driver unsigned or testsigning off (run scripts\\setup_dev_driver.ps1 -EnableTestSigning)"
             );
-#endif
         } else {
             banner = install_if_needed
                 ? driver_.last_error_message()
@@ -673,6 +600,67 @@ void Vortex64App::render_frame() {
             open_settings_popup_ = false;
         }
         render_settings_modal();
+
+#ifdef _WIN32
+        if (show_driver_setup_prompt_) {
+            ImGui::OpenPopup("###DriverSetupPromptModal");
+            show_driver_setup_prompt_ = false;
+        }
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal(
+                is_ru() ? "Настройка драйвера hwaccess.sys###DriverSetupPromptModal"
+                        : "hwaccess.sys Driver Setup###DriverSetupPromptModal",
+                nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            static bool copied_cmd = false;
+            static std::string cmd_str;
+            if (cmd_str.empty()) {
+                cmd_str = "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\vadim\\Documents\\Antigravity Projects\\Vortex64\\scripts\\setup_dev_driver.ps1\" -EnableTestSigning";
+                wchar_t exe_buf[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+                    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+                    const std::filesystem::path candidates[] = {
+                        exe_dir / L"scripts" / L"setup_dev_driver.ps1",
+                        exe_dir.parent_path() / L"scripts" / L"setup_dev_driver.ps1",
+                        exe_dir.parent_path().parent_path() / L"scripts" / L"setup_dev_driver.ps1",
+                        std::filesystem::current_path() / L"scripts" / L"setup_dev_driver.ps1"
+                    };
+                    for (const auto& c : candidates) {
+                        std::error_code ec;
+                        if (std::filesystem::exists(c, ec)) {
+                            cmd_str = "powershell -NoProfile -ExecutionPolicy Bypass -File \"" + c.string() + "\" -EnableTestSigning";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            ImGui::TextWrapped("%s", tr(
+                "Драйвер Ring-0 (hwaccess.sys) не загрузился: подпись не доверена или выключен режим testsigning.\n\n"
+                "Как включить (один раз):",
+                "Ring-0 driver (hwaccess.sys) failed to load: untrusted signature or testsigning is off.\n\n"
+                "How to enable (one-time):"
+            ));
+            ImGui::BulletText("%s", tr("1. Откройте PowerShell от имени Администратора", "1. Open PowerShell as Administrator"));
+            ImGui::BulletText("%s", tr("2. Вставьте (ПКМ или Ctrl+V на EN) и выполните команду:", "2. Paste and run the command below:"));
+            ImGui::BulletText("%s", tr("3. Если скрипт включил testsigning - перезагрузите ПК.", "3. If testsigning was enabled, reboot your PC."));
+            ImGui::Spacing();
+
+            ImGui::SetNextItemWidth(520.0f * ImGui::GetIO().FontGlobalScale);
+            ImGui::InputText("##DriverSetupCmd", cmd_str.data(), cmd_str.size() + 1, ImGuiInputTextFlags_ReadOnly);
+            ImGui::Spacing();
+
+            if (ImGui::Button(copied_cmd ? tr("Скопировано!", "Copied!") : tr("Скопировать команду", "Copy Command"))) {
+                ImGui::SetClipboardText(cmd_str.c_str());
+                copied_cmd = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Продолжить в Ring-3", "Continue in Ring-3"))) {
+                copied_cmd = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+#endif
     }
     ImGui::End();
 

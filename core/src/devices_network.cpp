@@ -1,16 +1,19 @@
 #include "vortex64/devices_network.hpp"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <iphlpapi.h>
 #include <windows.h>
+#include <initguid.h>
+#include <iphlpapi.h>
 #include <winioctl.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <usbioctl.h>
 #include <usbiodef.h>
-#include <initguid.h>
 #else
 #include <arpa/inet.h>
 #include <filesystem>
@@ -22,6 +25,7 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -194,14 +198,16 @@ std::vector<UsbDeviceInfo> detect_usb_devices() {
         }
         if (hub == INVALID_HANDLE_VALUE) continue;
 
-        USB_NODE_INFORMATION node_info{};
+        USB_NODE_INFORMATION node_info;
+        ZeroMemory(&node_info, sizeof(node_info));
         node_info.NodeType = UsbHub;
         DWORD bytes = 0;
         if (DeviceIoControl(hub, IOCTL_USB_GET_NODE_INFORMATION, &node_info, sizeof(node_info),
                             &node_info, sizeof(node_info), &bytes, nullptr)) {
             ULONG num_ports = node_info.u.HubInformation.HubDescriptor.bNumberOfPorts;
             for (ULONG p = 1; p <= num_ports; ++p) {
-                USB_NODE_CONNECTION_INFORMATION_EX conn{};
+                USB_NODE_CONNECTION_INFORMATION_EX conn;
+                ZeroMemory(&conn, sizeof(conn));
                 conn.ConnectionIndex = p;
                 if (DeviceIoControl(hub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
                                     &conn, sizeof(conn), &conn, sizeof(conn), &bytes, nullptr) &&
@@ -232,21 +238,21 @@ std::vector<UsbDeviceInfo> detect_usb_devices() {
 
 std::string if_type_name(IFTYPE t) {
     switch (t) {
-        case IF_TYPE_ETHERNET_CSMACD: return "Ethernet";
-        case IF_TYPE_IEEE80211:       return "Wi-Fi (802.11)";
+        case IF_TYPE_ETHERNET_CSMACD:   return "Ethernet";
+        case IF_TYPE_IEEE80211:         return "Wi-Fi (802.11)";
         case IF_TYPE_SOFTWARE_LOOPBACK: return "Loopback";
-        case IF_TYPE_TUNNEL:          return "Tunnel / VPN";
-        default:                      return "Other";
+        case IF_TYPE_TUNNEL:            return "Tunnel / VPN";
+        default:                        return "Other";
     }
 }
 
 std::string op_status_name(IF_OPER_STATUS st) {
     switch (st) {
-        case IfOperStatusUp:             return "Up";
-        case IfOperStatusDown:           return "Down";
-        case IfOperStatusDormant:        return "Dormant";
-        case IfOperStatusNotPresent:     return "Not Present";
-        default:                         return "Unknown";
+        case IfOperStatusUp:         return "Up";
+        case IfOperStatusDown:       return "Down";
+        case IfOperStatusDormant:    return "Dormant";
+        case IfOperStatusNotPresent: return "Not Present";
+        default:                     return "Unknown";
     }
 }
 

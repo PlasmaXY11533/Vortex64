@@ -161,6 +161,8 @@ private:
     AppSettings draft_settings_;
     bool open_settings_popup_ = false;
     bool settings_modal_open_ = false;
+    bool show_driver_setup_prompt_ = false;
+    bool driver_setup_prompt_shown_ = false;
     bool effective_light_theme_ = false;
 
     CpuTopologyAndInfo cpu_;
