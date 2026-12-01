@@ -279,6 +279,7 @@ private:
     std::string update_stage_;
     UpdateCheckResult update_result_;
     std::string update_install_msg_;
+    std::string update_last_checked_str_;
 };
 
 } // namespace vortex64

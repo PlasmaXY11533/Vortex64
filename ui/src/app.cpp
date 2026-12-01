@@ -984,8 +984,106 @@ void Vortex64App::render_settings_modal() {
                         &draft_settings_.minimize_to_tray);
         ImGui::Checkbox(tr("Кнопка \"Закрыть\" сворачивает окно в область уведомлений", "Close button minimizes to notification area"),
                         &draft_settings_.close_to_tray);
-        ImGui::Checkbox(tr("Автоматически проверять обновления на GitHub при запуске", "Automatically check GitHub Releases for updates on startup"),
-                        &draft_settings_.auto_check_updates);
+
+        ImGui::Spacing();
+        ImGui::TextColored(hdr_col, "%s", tr("Обновления", "Updates"));
+        ImGui::Spacing();
+        {
+            ImVec4 card_bg = effective_light_theme_ ? ImVec4(0.97f, 0.97f, 0.98f, 1.0f) : ImVec4(0.098f, 0.106f, 0.125f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, card_bg);
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * scale);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * scale, 12.0f * scale));
+            if (ImGui::BeginChild("SettingsUpdatesCard", ImVec2(0.0f, 0.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                bool checking = update_checking_.load();
+                bool downloading = update_downloading_.load();
+                UpdateCheckResult res_copy;
+                std::string checked_at;
+                float prog_copy = 0.0f;
+                std::string stage_copy;
+                {
+                    std::lock_guard<std::mutex> lk(update_mutex_);
+                    res_copy = update_result_;
+                    checked_at = update_last_checked_str_;
+                    prog_copy = update_progress_;
+                    stage_copy = update_stage_;
+                }
+
+                ImGui::Text(tr("Текущая версия: %s", "Current version: %s"), VORTEX64_VERSION_STR);
+                if (font_small_) ImGui::PushFont(font_small_);
+                if (!checked_at.empty()) {
+                    ImGui::TextDisabled(tr("Проверено: %s", "Checked: %s"), checked_at.c_str());
+                } else {
+                    ImGui::TextDisabled("%s", tr("Ещё не проверялось", "Not checked yet"));
+                }
+                if (font_small_) ImGui::PopFont();
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                // Left text + Right iOS-style toggle switch
+                float avail_w = ImGui::GetContentRegionAvail().x;
+                float sw_w = 42.0f * scale;
+                float sw_h = 22.0f * scale;
+                ImGui::BeginGroup();
+                ImGui::TextUnformatted(tr("Автопроверка обновлений", "Auto-check for updates"));
+                if (font_small_) ImGui::PushFont(font_small_);
+                ImGui::TextDisabled("%s", tr("Проверять последний релиз на GitHub при запуске", "Check latest GitHub release on startup"));
+                if (font_small_) ImGui::PopFont();
+                ImGui::EndGroup();
+
+                ImGui::SameLine(std::max(10.0f, avail_w - sw_w));
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                p.y += 4.0f * scale;
+                ImGui::SetCursorScreenPos(p);
+                if (ImGui::InvisibleButton("##AutoUpdateSwitch", ImVec2(sw_w, sw_h))) {
+                    draft_settings_.auto_check_updates = !draft_settings_.auto_check_updates;
+                }
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                bool on = draft_settings_.auto_check_updates;
+                ImU32 bg_col = on
+                    ? (effective_light_theme_ ? IM_COL32(0, 122, 255, 255) : IM_COL32(235, 238, 245, 255))
+                    : IM_COL32(72, 76, 86, 255);
+                ImU32 knob_col = on
+                    ? (effective_light_theme_ ? IM_COL32(255, 255, 255, 255) : IM_COL32(18, 20, 24, 255))
+                    : IM_COL32(220, 224, 232, 255);
+                dl->AddRectFilled(p, ImVec2(p.x + sw_w, p.y + sw_h), bg_col, sw_h * 0.5f);
+                float r = (sw_h - 4.0f * scale) * 0.5f;
+                float cx = on ? (p.x + sw_w - r - 2.0f * scale) : (p.x + r + 2.0f * scale);
+                dl->AddCircleFilled(ImVec2(cx, p.y + sw_h * 0.5f), r, knob_col);
+
+                ImGui::Spacing();
+                ImGui::BeginDisabled(checking || downloading);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * scale);
+                if (ImGui::Button(checking ? tr("Проверка...", "Checking...") : tr("Проверить обновления", "Check for Updates"),
+                                  ImVec2(-1.0f, 32.0f * scale))) {
+                    start_update_check();
+                }
+                ImGui::PopStyleVar();
+                ImGui::EndDisabled();
+
+                if (downloading) {
+                    ImGui::ProgressBar(prog_copy, ImVec2(-1.0f, 0.0f), stage_copy.c_str());
+                } else if (res_copy.checked && res_copy.success && res_copy.update_available) {
+                    ImGui::TextColored(ImVec4(0.24f, 0.88f, 0.45f, 1.0f), "%s %s",
+                                       tr("Доступна новая версия:", "New version available:"),
+                                       res_copy.latest_tag.c_str());
+                    if (!res_copy.matched_asset.download_url.empty()) {
+                        if (ImGui::Button(tr("Скачать и установить", "Download & Install"), ImVec2(-1.0f, 30.0f * scale))) {
+                            start_update_install();
+                        }
+                    }
+                } else if (res_copy.checked && res_copy.success) {
+                    ImGui::TextDisabled("%s (%s)", tr("Установлена последняя версия", "Up to date"), res_copy.latest_tag.c_str());
+                } else if (res_copy.checked && !res_copy.success) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.40f, 0.40f, 1.0f), "%s", res_copy.error_msg.c_str());
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor();
+        }
 
         ImGui::Spacing();
         ImGui::TextUnformatted(tr("При запуске Vortex64:", "When Vortex64 starts:"));
@@ -3573,9 +3671,20 @@ void Vortex64App::start_update_check() {
     }
     update_thread_ = std::thread([this]() {
         auto res = AutoUpdater::check_for_updates();
+        std::time_t now_t = std::time(nullptr);
+        std::tm local_tm{};
+#ifdef _WIN32
+        localtime_s(&local_tm, &now_t);
+#else
+        localtime_r(&now_t, &local_tm);
+#endif
+        char tbuf[32]{};
+        std::snprintf(tbuf, sizeof(tbuf), "%02d.%02d %02d:%02d",
+                      local_tm.tm_mday, local_tm.tm_mon + 1, local_tm.tm_hour, local_tm.tm_min);
         {
             std::lock_guard<std::mutex> lk(update_mutex_);
             update_result_ = std::move(res);
+            update_last_checked_str_ = tbuf;
             update_stage_.clear();
         }
         update_checking_.store(false);
