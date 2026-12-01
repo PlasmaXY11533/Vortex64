@@ -95,6 +95,7 @@ jobs:
           url="https://github.com/PlasmaXY11533/Vortex64"
           license=('MIT')
           depends=('sdl2' 'libglvnd' 'curl' 'libx11')
+          options=('!debug')
           package() {
               install -Dm755 "\${srcdir}/vortex64" "\${pkgdir}/usr/bin/vortex64"
               install -Dm755 "\${srcdir}/vortex64-cli" "\${pkgdir}/usr/bin/vortex64-cli"
@@ -104,7 +105,7 @@ jobs:
           useradd -m builder || true
           chown -R builder:builder /tmp/archpkg
           su - builder -c "cd /tmp/archpkg && makepkg -f --nodeps --noprepare --skipinteg"
-          cp /tmp/archpkg/*.pkg.tar.zst ./vortex64-arch-x86_64.pkg.tar.zst
+          cp "/tmp/archpkg/vortex64-${VER}-1-x86_64.pkg.tar.zst" ./vortex64-arch-x86_64.pkg.tar.zst
 
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
