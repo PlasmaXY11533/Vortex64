@@ -66,7 +66,7 @@ __attribute__((target("aes")))
 uint64_t run_aesni_blocks(uint8_t* data, size_t bytes, uint64_t rounds_repeat) {
     __m128i rk[11];
     for (int r = 0; r < 11; ++r) {
-        rk[r] = _mm_set1_epi32(0x13572468 + r * 0x11111111);
+        rk[r] = _mm_set1_epi32(static_cast<int>(0x13572468U + static_cast<uint32_t>(r) * 0x11111111U));
     }
     size_t blocks = bytes / 16;
     auto* ptr = reinterpret_cast<__m128i*>(data);
