@@ -37,6 +37,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#BinDir}\vortex64.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\vortex64-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceRoot}\packaging\windows\hwaccess.sys"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceRoot}\scripts\setup_dev_driver.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#SourceRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 

@@ -35,6 +35,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/vortex64-win64/scripts | Out-Null
           Copy-Item build/bin/Release/vortex64.exe dist/vortex64-win64/
           Copy-Item build/bin/Release/vortex64-cli.exe dist/vortex64-win64/
+          Copy-Item packaging/windows/hwaccess.sys dist/vortex64-win64/
           Copy-Item scripts/setup_dev_driver.ps1 dist/vortex64-win64/scripts/
           Copy-Item README.md dist/vortex64-win64/
           Compress-Archive -Path dist/vortex64-win64/* -DestinationPath vortex64-win64.zip -Force
