@@ -1304,9 +1304,9 @@ void Vortex64App::render_summary_page() {
     char ram_val[64]{};
     std::snprintf(ram_val, sizeof(ram_val), "%.1f / %.0f GB", used_gb, total_gb);
     char ram_sub[64]{};
-    std::snprintf(ram_sub, sizeof(ram_sub), tr("Занято %lu%% памяти", "%lu%% memory load"), mem.dwMemoryLoad);
+    std::snprintf(ram_sub, sizeof(ram_sub), tr("Занято %lu%% памяти", "%lu%% memory load"), mem_load_pct);
     draw_kpi_card("BentoRam", tr("ПАМЯТЬ (RAM)", "MEMORY"), ram_val, ram_sub, card_w, card_h,
-                  static_cast<float>(mem.dwMemoryLoad) / 100.0f,
+                  static_cast<float>(mem_load_pct) / 100.0f,
                   IM_COL32(48, 209, 88, 255));
 
     ImGui::SameLine();

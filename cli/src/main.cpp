@@ -90,7 +90,7 @@ int run_probe(const std::filesystem::path& drv_path) {
     vortex64::DriverInterface drv;
     if (!drv.open_or_install(drv_path)) {
         std::fprintf(stderr, "[ERR] Failed to open/install driver (%lu): %s\n",
-                     drv.last_error_code(), drv.last_error_message().c_str());
+                     static_cast<unsigned long>(drv.last_error_code()), drv.last_error_message().c_str());
         return 1;
     }
 
