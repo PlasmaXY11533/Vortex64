@@ -255,15 +255,15 @@ std::vector<StorageDriveInfo> StorageSmartDetector::detect() {
 
         // Try RW first for SMART/NVMe, fall back to Read/Query only for non-admin
         HANDLE h = CreateFileW(path_w, GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, 0, nullptr);
         bool rw_access = (h != INVALID_HANDLE_VALUE);
         if (h == INVALID_HANDLE_VALUE) {
-            h = CreateFileW(path_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            h = CreateFileW(path_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, 0, nullptr);
         }
         if (h == INVALID_HANDLE_VALUE) {
-            h = CreateFileW(path_w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            h = CreateFileW(path_w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, 0, nullptr);
         }
         if (h == INVALID_HANDLE_VALUE) {
