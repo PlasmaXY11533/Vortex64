@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -232,7 +233,7 @@ void test_phase3_sensors_shm_logger_alerts_http() {
     vortex64::SensorManager mgr;
     mgr.initialize(nullptr);
     mgr.poll_once(cpu, nullptr);
-    Sleep(30);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     mgr.poll_once(cpu, nullptr);
 
     assert(!mgr.sensors().empty());

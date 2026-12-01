@@ -251,7 +251,7 @@ void Vortex64App::start_telemetry_worker() {
         while (telemetry_running_.load(std::memory_order_acquire)) {
             int wait_ms = std::clamp(settings_.refresh_interval_ms, 250, 5000);
             for (int elapsed = 0; elapsed < wait_ms && telemetry_running_.load(std::memory_order_acquire); elapsed += 50) {
-                Sleep(50);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             if (!telemetry_running_.load(std::memory_order_acquire)) break;
             if (!settings_.auto_refresh_clocks) continue;
@@ -2276,15 +2276,15 @@ void Vortex64App::render_osd_tray_page() {
     ImGui::SliderInt(tr("Размер шрифта", "Font Size"), &cfg.font_size, 10, 36);
 
     float col[3] = {
-        GetRValue(cfg.text_color) / 255.0f,
-        GetGValue(cfg.text_color) / 255.0f,
-        GetBValue(cfg.text_color) / 255.0f
+        static_cast<float>(cfg.text_color & 0xFFU) / 255.0f,
+        static_cast<float>((cfg.text_color >> 8) & 0xFFU) / 255.0f,
+        static_cast<float>((cfg.text_color >> 16) & 0xFFU) / 255.0f
     };
     ImGui::SetNextItemWidth(220.0f * scale);
     if (ImGui::ColorEdit3(tr("Цвет текста OSD", "OSD Text Color"), col)) {
-        cfg.text_color = RGB(static_cast<BYTE>(col[0] * 255),
-                             static_cast<BYTE>(col[1] * 255),
-                             static_cast<BYTE>(col[2] * 255));
+        cfg.text_color = static_cast<v64_color_t>(col[0] * 255.0f) |
+                         (static_cast<v64_color_t>(col[1] * 255.0f) << 8) |
+                         (static_cast<v64_color_t>(col[2] * 255.0f) << 16);
     }
 
     if (cfg.enabled && ImGui::Button(tr("Применить к OSD сейчас", "Update OSD Now"))) {
