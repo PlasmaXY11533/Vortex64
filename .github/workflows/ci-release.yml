@@ -27,19 +27,31 @@ jobs:
           .\build\bin\Release\vortex64-cli.exe --version
           .\build\bin\Release\vortex64.exe --smoke-test
 
-      - name: Package Windows Zip
+      - name: Package Windows Installer & Portable Zip
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          New-Item -ItemType Directory -Force -Path dist/vortex64-win64 | Out-Null
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist/vortex64-win64/scripts | Out-Null
           Copy-Item build/bin/Release/vortex64.exe dist/vortex64-win64/
           Copy-Item build/bin/Release/vortex64-cli.exe dist/vortex64-win64/
+          Copy-Item scripts/setup_dev_driver.ps1 dist/vortex64-win64/scripts/
+          Copy-Item README.md dist/vortex64-win64/
           Compress-Archive -Path dist/vortex64-win64/* -DestinationPath vortex64-win64.zip -Force
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$ver" packaging/windows/vortex64.iss
 
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: vortex64-win64
-          path: vortex64-win64.zip
+          path: |
+            Vortex64-Setup.exe
+            vortex64-win64.zip
 
   build-archlinux:
     runs-on: ubuntu-latest
@@ -63,18 +75,44 @@ jobs:
           ./build/bin/vortex64-cli --version
           xvfb-run -a ./build/bin/vortex64 --smoke-test
 
-      - name: Package Linux Tarball
+      - name: Package Arch pkg.tar.zst & Linux Tarball
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          VER="${GITHUB_REF_NAME#v}"
           mkdir -p dist/vortex64-linux-x86_64
-          cp build/bin/vortex64 build/bin/vortex64-cli packaging/arch/vortex64.desktop dist/vortex64-linux-x86_64/
+          cp build/bin/vortex64 build/bin/vortex64-cli packaging/arch/vortex64.desktop packaging/arch/install.sh dist/vortex64-linux-x86_64/
+          chmod +x dist/vortex64-linux-x86_64/install.sh
           tar -C dist -czf vortex64-linux-x86_64.tar.gz vortex64-linux-x86_64
+
+          mkdir -p /tmp/archpkg/src
+          cp build/bin/vortex64 build/bin/vortex64-cli packaging/arch/vortex64.desktop /tmp/archpkg/src/
+          cat > /tmp/archpkg/PKGBUILD <<EOF
+          pkgname=vortex64
+          pkgver=${VER}
+          pkgrel=1
+          pkgdesc="Cross-platform hardware diagnostics, live telemetry sensors, benchmarks, and reporting suite"
+          arch=('x86_64')
+          url="https://github.com/PlasmaXY11533/Vortex64"
+          license=('MIT')
+          depends=('sdl2' 'libglvnd' 'curl' 'libx11')
+          package() {
+              install -Dm755 "\${srcdir}/vortex64" "\${pkgdir}/usr/bin/vortex64"
+              install -Dm755 "\${srcdir}/vortex64-cli" "\${pkgdir}/usr/bin/vortex64-cli"
+              install -Dm644 "\${srcdir}/vortex64.desktop" "\${pkgdir}/usr/share/applications/vortex64.desktop"
+          }
+          EOF
+          useradd -m builder || true
+          chown -R builder:builder /tmp/archpkg
+          su - builder -c "cd /tmp/archpkg && makepkg -f --nodeps --noprepare --skipinteg"
+          cp /tmp/archpkg/*.pkg.tar.zst ./vortex64-arch-x86_64.pkg.tar.zst
 
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: vortex64-linux
-          path: vortex64-linux-x86_64.tar.gz
+          path: |
+            vortex64-arch-x86_64.pkg.tar.zst
+            vortex64-linux-x86_64.tar.gz
 
   release:
     needs: [ build-windows, build-archlinux ]
@@ -90,5 +128,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            artifacts/Vortex64-Setup.exe
             artifacts/vortex64-win64.zip
+            artifacts/vortex64-arch-x86_64.pkg.tar.zst
             artifacts/vortex64-linux-x86_64.tar.gz
