@@ -56,15 +56,15 @@ std::string current_timestamp_str() {
 // Partial RTSS SharedMemory v2 layout (official RTSS SDK public contract)
 #pragma pack(push, 1)
 struct RtssSharedMemHeader {
-    DWORD dwSignature;      // 'RTSS' (0x52545353)
-    DWORD dwVersion;        // 0x00020000+
-    DWORD dwAppEntrySize;
-    DWORD dwAppArrOffset;
-    DWORD dwAppArrSize;
-    DWORD dwOSDEntrySize;
-    DWORD dwOSDArrOffset;
-    DWORD dwOSDArrSize;
-    DWORD dwOSDFrame;
+    uint32_t dwSignature;      // 'RTSS' (0x52545353)
+    uint32_t dwVersion;        // 0x00020000+
+    uint32_t dwAppEntrySize;
+    uint32_t dwAppArrOffset;
+    uint32_t dwAppArrSize;
+    uint32_t dwOSDEntrySize;
+    uint32_t dwOSDArrOffset;
+    uint32_t dwOSDArrSize;
+    uint32_t dwOSDFrame;
 };
 #pragma pack(pop)
 
@@ -346,7 +346,11 @@ void SensorLogger::stop() {
 
 void AlertEngine::test_fire(const AlertRule& rule, const NotifyCallback& notify_cb) {
     if (rule.play_sound) {
+#ifdef _WIN32
         MessageBeep(MB_ICONWARNING);
+#else
+        std::putchar('\a');
+#endif
     }
     if (rule.show_notification && notify_cb) {
         char msg[160]{};
@@ -354,6 +358,7 @@ void AlertEngine::test_fire(const AlertRule& rule, const NotifyCallback& notify_
         notify_cb("Vortex64 Sensor Alert", msg);
     }
     if (!rule.command_line.empty()) {
+#ifdef _WIN32
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
@@ -363,6 +368,10 @@ void AlertEngine::test_fire(const AlertRule& rule, const NotifyCallback& notify_
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
+#else
+        std::string cmd = rule.command_line + " >/dev/null 2>&1 &";
+        (void)std::system(cmd.c_str());
+#endif
     }
 }
 

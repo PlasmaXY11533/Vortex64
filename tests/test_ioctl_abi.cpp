@@ -23,10 +23,21 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <thread>
+
+#undef assert
+#define assert(expr)                                                                 \
+    do {                                                                             \
+        if (!(expr)) {                                                               \
+            std::fprintf(stderr, "Test check failed: %s (%s:%d)\n", #expr, __FILE__, \
+                         __LINE__);                                                  \
+            std::abort();                                                            \
+        }                                                                            \
+    } while (0)
 
 // Compile-time ABI layout verification (Ring-0 <-> Ring-3 binary contract)
 static_assert(sizeof(HWACCESS_VERSION_INFO) == 16, "HWACCESS_VERSION_INFO size mismatch");
@@ -51,7 +62,7 @@ static_assert(offsetof(HWACCESS_PCI_CONFIG_REQ, size) == 16, "PCI config size of
 namespace {
 
 void test_ioctl_codes_unique() {
-    const DWORD codes[] = {
+    const uint32_t codes[] = {
         IOCTL_HWACCESS_GET_VERSION,
         IOCTL_HWACCESS_READ_MSR,
         IOCTL_HWACCESS_WRITE_MSR,
@@ -67,7 +78,7 @@ void test_ioctl_codes_unique() {
         IOCTL_HWACCESS_UNMAP_PHYS_MEM,
     };
 
-    std::set<DWORD> unique_codes(std::begin(codes), std::end(codes));
+    std::set<uint32_t> unique_codes(std::begin(codes), std::end(codes));
     assert(unique_codes.size() == std::size(codes));
 }
 
@@ -75,7 +86,9 @@ void test_closed_driver_guards() {
     vortex64::DriverInterface drv;
     assert(!drv.is_open());
     assert(!drv.get_version().has_value());
+#ifdef _WIN32
     assert(drv.last_error_code() == ERROR_INVALID_HANDLE);
+#endif
 
     assert(!drv.read_msr(0x10).has_value());
     assert(!drv.write_msr(0x10, 0));
@@ -99,6 +112,7 @@ void test_missing_driver_file_error() {
 }
 
 void test_local_mutex_guard_semantics() {
+#ifdef _WIN32
     // Test NamedMutexGuard move semantics using a local-session mutex (works unprivileged too)
     HANDLE h1 = CreateMutexW(nullptr, FALSE, L"Local\\Vortex64_UnitTest_Mutex");
     assert(h1 != nullptr);
@@ -114,6 +128,15 @@ void test_local_mutex_guard_semantics() {
 
     g2.unlock();
     assert(!g2.is_locked());
+#else
+    vortex64::NamedMutexGuard g1(true);
+    assert(g1.is_locked());
+    vortex64::NamedMutexGuard g2(std::move(g1));
+    assert(!g1.is_locked());
+    assert(g2.is_locked());
+    g2.unlock();
+    assert(!g2.is_locked());
+#endif
 }
 
 void test_cpu_and_firmware_detection() {
@@ -215,6 +238,7 @@ void test_phase3_sensors_shm_logger_alerts_http() {
     assert(!mgr.sensors().empty());
     assert(mgr.shared_memory().is_active());
 
+#ifdef _WIN32
     // Verify Shared Memory contents readable by external consumer
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\Vortex64_SharedMemory");
     assert(h != nullptr);
@@ -224,6 +248,7 @@ void test_phase3_sensors_shm_logger_alerts_http() {
     assert(hdr->entry_count >= 1);
     UnmapViewOfFile(hdr);
     CloseHandle(h);
+#endif
 
     // Verify CSV & HTML logger
     auto csv_path = std::filesystem::temp_directory_path() / "vortex64_test_log.csv";
