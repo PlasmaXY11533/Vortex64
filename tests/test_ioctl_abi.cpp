@@ -152,11 +152,15 @@ void test_cpu_and_firmware_detection() {
     assert(cpu.measured_tsc_mhz > 100.0);
 
     auto smbios = vortex64::FirmwareDetector::detect_smbios();
+    auto acpi = vortex64::FirmwareDetector::detect_acpi();
+#ifdef _WIN32
     assert(smbios.major_version >= 2);
     assert(!smbios.bios.vendor.empty());
-
-    auto acpi = vortex64::FirmwareDetector::detect_acpi();
     assert(!acpi.tables.empty());
+#else
+    (void)smbios;
+    (void)acpi;
+#endif
 }
 
 void test_spd_edid_and_phase2b_detectors() {
@@ -207,12 +211,18 @@ void test_spd_edid_and_phase2b_detectors() {
 
     // 3. Live host probes (DXGI, Storage, Devices/Network)
     auto gpu_disp = vortex64::GpuDisplayDetector::detect();
-    assert(!gpu_disp.gpus.empty());
     auto drives = vortex64::StorageSmartDetector::detect();
-    assert(!drives.empty());
     auto devs = vortex64::DevicesNetworkDetector::detect();
+#ifdef _WIN32
+    assert(!gpu_disp.gpus.empty());
+    assert(!drives.empty());
     assert(!devs.pci_devices.empty());
     assert(!devs.network_adapters.empty());
+#else
+    (void)gpu_disp;
+    (void)drives;
+    (void)devs;
+#endif
 
     // 4. Settings roundtrip
     auto tmp_ini = std::filesystem::temp_directory_path() / "vortex64_unit_test.ini";
@@ -296,8 +306,13 @@ void test_phase4_software_and_security_audit() {
 
     std::vector<vortex64::ServiceOrDriverEntry> svcs, drvs;
     vortex64::SoftwareAuditDetector::detect_services_and_drivers(svcs, drvs);
+#ifdef _WIN32
     assert(!svcs.empty());
     assert(!drvs.empty());
+#else
+    (void)svcs;
+    (void)drvs;
+#endif
 
     auto env = vortex64::SoftwareAuditDetector::detect_environment_vars();
     assert(!env.empty());
