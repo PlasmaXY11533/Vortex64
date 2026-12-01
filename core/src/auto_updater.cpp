@@ -311,7 +311,24 @@ UpdateCheckResult AutoUpdater::parse_github_release_json(
     }
 
     res.success = true;
-    res.update_available = (compare_versions(current_ver, res.latest_tag) < 0);
+    int cmp = compare_versions(current_ver, res.latest_tag);
+    res.update_available = (cmp < 0);
+    if (cmp == 0 && res.published_at.size() >= 10) {
+        // Compare YYYY-MM-DD of release against binary compile date (__DATE__)
+        static const char* kMonths[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+        const char* d = __DATE__; // e.g. "Dec  2 2026"
+        int m = 1;
+        for (int i = 0; i < 12; ++i) {
+            if (std::strncmp(d, kMonths[i], 3) == 0) { m = i + 1; break; }
+        }
+        int day = std::atoi(d + 4);
+        int year = std::atoi(d + 7);
+        char iso[16]{};
+        std::snprintf(iso, sizeof(iso), "%04d-%02d-%02d", year, m, day);
+        if (res.published_at.substr(0, 10) > std::string(iso)) {
+            res.update_available = true;
+        }
+    }
     return res;
 }
 
