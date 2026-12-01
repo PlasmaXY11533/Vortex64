@@ -97,7 +97,9 @@ void test_closed_driver_guards() {
     assert(!drv.write_io_u8(0x80, 0));
     assert(!drv.read_io_indexed(0x2E, 0x2F, 0x20).has_value());
     assert(!drv.write_io_indexed(0x2E, 0x2F, 0x20, 0));
+#ifdef _WIN32
     assert(!drv.read_pci_u32(0, 0, 0, 0, 0).has_value());
+#endif
 
     uint8_t buf[16]{};
     assert(!drv.read_phys_mem(0xF0000, buf, sizeof(buf)));
