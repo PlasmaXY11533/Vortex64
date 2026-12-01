@@ -95,12 +95,11 @@ cmake --build build --parallel
 
 Для полного доступа к температурам CPU (DTS), энергопотреблению (RAPL) и датчикам материнской платы требуется включённый режим тестовой подписи (`testsigning`) и доверие к сертификату драйвера:
 
-1. Убедитесь, что **Secure Boot** отключён в BIOS/UEFI (при включённом Secure Boot Windows блокирует `bcdedit /set testsigning on`).
-2. Откройте **PowerShell от имени администратора** и выполните:
+1. Откройте **PowerShell от имени администратора** и выполните:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup_dev_driver.ps1" -EnableTestSigning
    ```
-3. Перезагрузите компьютер, если скрипт включил `testsigning`.
+2. Перезагрузите компьютер, если скрипт включил `testsigning`.
 
 > Без драйвера `hwaccess.sys` программа автоматически работает в режиме **Ring-3**.
 
