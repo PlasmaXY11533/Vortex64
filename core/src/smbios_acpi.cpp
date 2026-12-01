@@ -117,11 +117,13 @@ std::string format_smbios_uuid(const uint8_t* u) {
     return buf;
 }
 
+#ifdef _WIN32
 uint32_t signature_to_dw(const char* sig4) {
     uint32_t v = 0;
     std::memcpy(&v, sig4, 4);
     return v;
 }
+#endif
 
 } // namespace
 

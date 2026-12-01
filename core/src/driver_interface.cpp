@@ -933,8 +933,8 @@ std::optional<HWACCESS_VERSION_INFO> DriverInterface::get_version() {
     v.patch = HWACCESS_VERSION_PATCH;
     if (access("/dev/cpu/0/msr", R_OK) == 0) v.capabilities |= HWACCESS_CAP_MSR;
     if (port_fd_ >= 0) v.capabilities |= HWACCESS_CAP_IO_PORT;
-    if (access("/sys/bus/pci/devices", R_OK) == 0) v.capabilities |= HWACCESS_CAP_PCI_CONFIG;
-    if (mem_fd_ >= 0) v.capabilities |= HWACCESS_CAP_PHYS_MEM | HWACCESS_CAP_MAP_PHYS;
+    if (access("/sys/bus/pci/devices", R_OK) == 0) v.capabilities |= HWACCESS_CAP_PCI_LEGACY | HWACCESS_CAP_PCI_ECAM;
+    if (mem_fd_ >= 0) v.capabilities |= HWACCESS_CAP_PHYS_MEM | HWACCESS_CAP_PHYS_MAP;
     return v;
 }
 

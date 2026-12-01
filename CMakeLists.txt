@@ -25,6 +25,7 @@ if(WIN32)
         NOMINMAX
         UNICODE
         _UNICODE
+        _CRT_SECURE_NO_WARNINGS
     )
 endif()
 
